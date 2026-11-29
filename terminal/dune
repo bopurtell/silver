@@ -31,6 +31,8 @@
    workloads_view_test
   terminal_result_view
   syntax_highlight
+  json_format
+  json_format_test
   syntax_highlight_test
   syntax_highlight_view_test
   artifact_view

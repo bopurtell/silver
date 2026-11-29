@@ -74,8 +74,8 @@ type artifact_view =
   ; bundle : Artifact_view.Bundle.t option
   }
 
-let create_artifact_view ~artifact ~content ~truncated =
-  { artifact; content; truncated; viewport = Artifact_view.Path_text.create content
+let create_artifact_view ?name ~artifact ~content ~truncated () =
+  { artifact; content; truncated; viewport = Artifact_view.Path_text.create ?name content
   ; bundle = None }
 ;;
 
@@ -757,6 +757,14 @@ let project_artifacts session =
       Project_id.equal artifact.project project.id)
     |> List.sort ~compare:(fun a b ->
       Timestamp.compare b.metadata.provenance.created_at a.metadata.provenance.created_at)
+;;
+
+(* The display name (a bundle-relative path for bundle files) picks preview formatting
+   and highlighting. *)
+let artifact_name session id =
+  List.find (project_artifacts session) ~f:(fun (artifact : Artifact.t) ->
+    Artifact_id.equal artifact.id id)
+  |> Option.map ~f:(fun (artifact : Artifact.t) -> artifact.metadata.display_name)
 ;;
 
 let reconcile_selection session =
@@ -4119,7 +4127,8 @@ let load_bundle_artifact session view (bundle : Artifact_view.Bundle.t) =
     | Ok (content, truncated) ->
       view.content <- content;
       view.truncated <- truncated;
-      view.viewport <- Artifact_view.Path_text.create content)
+      view.viewport
+      <- Artifact_view.Path_text.create ?name:(artifact_name session artifact_id) content)
 ;;
 
 let open_preparation_bundle session (attempt : Preparation.Attempt.t) id =
@@ -4135,7 +4144,7 @@ let open_preparation_bundle session (attempt : Preparation.Attempt.t) id =
          ; generation = 0; awaiting_g = false
          ; search_edit = None; search_query = ""; search_notice = None; search_match = None }
        in
-       let view = { (create_artifact_view ~artifact:id ~content:"" ~truncated:false)
+       let view = { (create_artifact_view ~artifact:id ~content:"" ~truncated:false ())
                     with bundle = Some bundle } in
        session.artifact_view <- Some view;
        load_bundle_artifact session view bundle)
@@ -4173,7 +4182,13 @@ let inspect_artifact session =
          | Error message -> session.status <- "artifact retrieval failed: " ^ message
          | Ok (content, truncated) ->
            session.artifact_view
-           <- Some (create_artifact_view ~artifact:artifact_id ~content ~truncated);
+           <- Some
+                (create_artifact_view
+                   ?name:(artifact_name session artifact_id)
+                   ~artifact:artifact_id
+                   ~content
+                   ~truncated
+                   ());
            session.status
            <- (if truncated then "artifact view truncated at 1 MiB" else "artifact loaded")))
 ;;
@@ -5823,7 +5838,14 @@ let session_of_baseline_fixture (fixture : Baseline_fixture.t) =
          Int.max offset (record.offset + 1));
     state.fetch <- fetch);
   Option.iter fixture.artifact_view ~f:(fun { artifact; content; truncated } ->
-    session.artifact_view <- Some (create_artifact_view ~artifact ~content ~truncated));
+    session.artifact_view
+    <- Some
+         (create_artifact_view
+            ?name:(artifact_name session artifact)
+            ~artifact
+            ~content
+            ~truncated
+            ()));
   Option.iter fixture.hierarchy ~f:(fun (hierarchy, state) ->
     let nodes, children = index_hierarchy hierarchy in
     session.hierarchy_view
@@ -11347,6 +11369,10 @@ let tui
            | Key_press { key; mods = [ Shift ] }
              when (key_is 'n' key || key_is 'N' key) && Poly.equal bundle.focus Preview ->
              find ~direction:(-1) ~include_current:false
+           | Key_press { key; mods = [] } when key_is 'p' key && Poly.equal bundle.focus Preview ->
+             (* The match row indexes the old layout; [match_index] drops it. *)
+             ignore (Artifact_view.Path_text.toggle_format view.viewport : bool);
+             Effect.Ignore
            | _ -> Effect.Ignore)
       | None ->
       (match event with
@@ -11359,6 +11385,8 @@ let tui
        | Key_press { key = End; mods = [] } -> set_scroll viewport.maximum
        | Key_press { key; mods = [] } when key_is 'j' key -> scroll 1
        | Key_press { key; mods = [] } when key_is 'k' key -> scroll (-1)
+       | Key_press { key; mods = [] } when key_is 'p' key ->
+         ignore (Artifact_view.Path_text.toggle_format view.viewport : bool)
        | _ -> ());
       Effect.Ignore)
     else if Option.is_some session.artifact_view

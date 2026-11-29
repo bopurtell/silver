@@ -55,6 +55,14 @@ Press `Enter` or `Tab` to focus Preview. Use `j` / `k` to scroll by line,
 `Ctrl-d` / `Ctrl-u` to move half a page, and `gg` / `G` to jump to the start
 or end. To find text in Preview, type `/`, enter a search term, and press
 `Enter`; `n` / `N` move to the next or previous match. `Tab` returns to Files.
+Preview highlights OCaml, dune, JSON, Verilog, SDC/Tcl and YAML files in the
+editor's syntax colours. Compact JSON (a single line, or long dense lines) is
+shown re-indented with two spaces and the status row says `formatted`. If the
+preview was cut at 1 MiB, it says `formatted (incomplete)`. Keys, numbers and
+strings are shown exactly as written. Already-indented JSON is shown as written.
+Press `p` in Preview (or in a single-file artifact view) to switch between the
+formatted and raw text; the hint row offers `p` only when a formatted layout exists.
+Line counts, scrolling and search use the text currently shown.
 `Esc` cancels an open search prompt or, outside the prompt, leaves the explorer
 and restores the preparation attempt you were inspecting.
 

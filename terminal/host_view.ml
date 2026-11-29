@@ -4217,7 +4217,19 @@ let artifact_line_status ~truncated (viewport : Artifact_view.Path_text.viewport
        (viewport.scroll + 1)
        (Int.min total (viewport.scroll + viewport.visible))
        total)
+  ^ (match Artifact_view.Path_text.format_state viewport with
+     | Some (Formatted Complete) -> " · formatted"
+     | Some (Formatted Incomplete) -> " · formatted (incomplete)"
+     | Some Raw | None -> "")
   ^ if truncated then " · Truncated at 1 MiB" else ""
+;;
+
+(* The formatted/raw toggle, named only for text that has a formatted layout. *)
+let format_hint (viewport : Artifact_view.Path_text.viewport) =
+  match Artifact_view.Path_text.format_state viewport with
+  | Some (Formatted _) -> " | p raw"
+  | Some Raw -> " | p format"
+  | None -> ""
 ;;
 
 (* Syntax tokens take the palette slot the embedded editor gives their category
@@ -4312,13 +4324,13 @@ let render_path_artifact
     ; inspector_hints
         host
         ~width
-        "Esc back | j/k scroll | PgUp/PgDn page | Home/End"
+        ("Esc back | j/k scroll | PgUp/PgDn page | Home/End" ^ format_hint viewport)
     ]
   |> box ~width ~height
   |> colored appearance Background
 ;;
 
-let bundle_hint_text (bundle : Artifact_view.Bundle.t) =
+let bundle_hint_text ?(format = "") (bundle : Artifact_view.Bundle.t) =
   match bundle.search_edit, bundle.search_notice with
   | Some query, _ -> Role.Focus, "FIND INPUT | Enter search | Esc cancel | /" ^ Artifact_view.safe query
   | None, Some notice ->
@@ -4329,7 +4341,11 @@ let bundle_hint_text (bundle : Artifact_view.Bundle.t) =
      | Files ->
        Muted, "Esc back | Tab/h/l focus | j/k select | gg/G | Ctrl-d/u | Enter open"
      | Preview ->
-       Muted, "Esc back | Tab/h/l focus | j/k scroll | gg/G | Ctrl-d/u | / find | n/N next")
+       (* The format toggle takes the place of Ctrl-d/u so the row fits 80 columns. *)
+       ( Muted
+       , if String.is_empty format
+         then "Esc back | Tab/h/l focus | j/k scroll | gg/G | Ctrl-d/u | / find | n/N next"
+         else "Esc back | Tab/h/l focus | j/k scroll | gg/G | / find | n/N next" ^ format ))
 ;;
 
 let render_bundle_artifact host ~width ~height
@@ -4408,7 +4424,7 @@ let render_bundle_artifact host ~width ~height
     |> box ~width ~height:(height - Artifact_view.Bundle.header_rows - 1)
     |> colored appearance Background
   in
-  let hint_role, hints = bundle_hint_text bundle in
+  let hint_role, hints = bundle_hint_text ~format:(format_hint viewport) bundle in
   View.vcat
     [ inspector_heading
         host

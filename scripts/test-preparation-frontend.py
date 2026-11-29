@@ -271,7 +271,8 @@ def acceptance(t, check, http, runs, presets, args):
     # attempt selected: the latest attempt has no bundle. The first published
     # artifact is the manifest, distinct from the config opened via the palette.
     # Two files share a basename but have entirely different contents.
-    manifest_marker = '"project":"frontend-fixture"'
+    # The fixture writes a minified manifest; Preview shows it re-indented.
+    manifest_marker = '"project": "frontend-fixture"'
     metadata_marker = 'Distinct metadata config'
     config_marker = 'Published ASIC config'
     file_list = ['files', 'preview', 'manifest.json', 'metadata/config.json', 'src/config.json']

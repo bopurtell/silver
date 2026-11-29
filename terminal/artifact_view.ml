@@ -283,24 +283,69 @@ module Path_text = struct
      per-line syntax spans can be mapped onto rows. *)
   type wrapped =
     { width : int
+    ; lines : string array
     ; rows : string array
     ; row_line : int array
     ; row_offset : int array
     }
 
+  (* A compact JSON file is shown re-indented ([Json_format]) unless toggled to raw;
+     either way rows, search, scrolling and highlighting use the displayed lines. *)
+  type format_state =
+    | Formatted of Json_format.outcome
+    | Raw (* a formatted layout exists but the raw text is shown *)
+  [@@deriving sexp_of, equal]
+
   type t =
-    { lines : string array Lazy.t
+    { raw : string array Lazy.t
+    ; formatted : string array option Lazy.t
+    ; outcome : Json_format.outcome option Lazy.t
+    ; mutable show_formatted : bool
     ; mutable wrapped : wrapped option
     ; mutable scroll : int
-    ; mutable highlight : Syntax_highlight.Document.t option
+    ; mutable highlight : (string array * Syntax_highlight.Document.t) option
     }
 
-  let create content =
-    { lines = lazy (String.split_lines content |> List.map ~f:safe |> Array.of_list)
+  let split content = String.split_lines content |> List.map ~f:safe |> Array.of_list
+
+  let create ?name content =
+    let reformatted =
+      lazy
+        (match Option.bind name ~f:Syntax_highlight.Language.of_name with
+         | Some Json -> Json_format.reformat content
+         | _ -> None)
+    in
+    { raw = lazy (split content)
+    ; formatted = lazy (Option.map (Lazy.force reformatted) ~f:(fun (text, _) -> split text))
+    ; outcome = lazy (Option.map (Lazy.force reformatted) ~f:snd)
+    ; show_formatted = true
     ; wrapped = None
     ; scroll = 0
     ; highlight = None
     }
+  ;;
+
+  let lines t =
+    match t.show_formatted, Lazy.force t.formatted with
+    | true, Some lines -> lines
+    | _ -> Lazy.force t.raw
+  ;;
+
+  let state t =
+    Option.map (Lazy.force t.outcome) ~f:(fun outcome ->
+      if t.show_formatted then Formatted outcome else Raw)
+  ;;
+
+  (* Switch between the formatted and raw layouts, from the top. False when the text has
+     no formatted layout. *)
+  let toggle_format t =
+    match Lazy.force t.formatted with
+    | None -> false
+    | Some _ ->
+      t.show_formatted <- not t.show_formatted;
+      t.wrapped <- None;
+      t.scroll <- 0;
+      true
   ;;
 
   type viewport =
@@ -338,7 +383,7 @@ module Path_text = struct
         offset + String.length row)
       |> (ignore : int -> unit));
     let array list = Array.of_list (List.rev list) in
-    { width; rows = array !rows; row_line = array !row_line; row_offset = array !row_offset }
+    { width; lines; rows = array !rows; row_line = array !row_line; row_offset = array !row_offset }
   ;;
 
   (* [width] and [height] are the text cells and rows the pane paints; [Pane] computes
@@ -349,7 +394,7 @@ module Path_text = struct
       match t.wrapped with
       | Some wrapped when wrapped.width = width -> wrapped
       | _ ->
-        let wrapped = wrap_lines (Lazy.force t.lines) ~width in
+        let wrapped = wrap_lines (lines t) ~width in
         t.wrapped <- Some wrapped;
         remember t wrapped;
         wrapped
@@ -381,13 +426,14 @@ module Path_text = struct
     | Some (t, wrapped) ->
       let document =
         match t.highlight with
-        | Some document
-          when Syntax_highlight.Language.equal
-                 (Syntax_highlight.Document.language document)
-                 language -> document
+        | Some (lines, document)
+          when phys_equal lines wrapped.lines
+               && Syntax_highlight.Language.equal
+                    (Syntax_highlight.Document.language document)
+                    language -> document
         | _ ->
-          let document = Syntax_highlight.Document.create language (Lazy.force t.lines) in
-          t.highlight <- Some document;
+          let document = Syntax_highlight.Document.create language wrapped.lines in
+          t.highlight <- Some (wrapped.lines, document);
           document
       in
       Syntax_highlight.clip
@@ -395,6 +441,9 @@ module Path_text = struct
         ~offset:wrapped.row_offset.(index)
         ~length:(String.length viewport.rows.(index))
   ;;
+
+  (* The formatting state of the text a viewport shows, if it has a formatted layout. *)
+  let format_state viewport = Option.bind (origin viewport) ~f:(fun (t, _) -> state t)
 
   (* Heading row, one framed text pane, hint row. *)
   let layout ~(appearance : Appearance.t) ~width ~height =

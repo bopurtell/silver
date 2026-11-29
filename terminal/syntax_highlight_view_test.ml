@@ -92,7 +92,8 @@ let classify appearance ~role view ~x ~y =
   in
   List.find_map candidates ~f:(fun (code, attrs) ->
     if String.equal actual (expected attrs) then Some code else None)
-  |> Option.value ~default:'?'
+  (* Row padding beyond the text is not a token. *)
+  |> Option.value ~default:(if String.equal glyph " " then ' ' else '?')
 ;;
 
 (* Screen cell of the first text row (below the status row) of [pane]. *)
@@ -281,3 +282,200 @@ let%expect_test "colours come from the active palette in light and dark schemes"
       }];
   [%expect {| ((schemes 71) (mismatches ())) |}]
 ;;
+
+(* Compact JSON is shown re-indented; rows, counts, search and highlighting all refer to
+   the displayed (formatted) lines, and [p] toggles back to the raw text. *)
+module Formatting = struct
+  let minified = {|{"name":"core","sizes":[1,-1.5e+10],"ok":true,"empty":{}}|}
+
+  let render ?query ~text ~width ~height () =
+    let host = host Appearance.Scheme.silver_dark in
+    let appearance = H.effective_appearance host in
+    let layout = Artifact_view.Bundle.layout ~appearance ~width ~height in
+    let viewport = Artifact_view.Path_text.pane_viewport text layout.preview in
+    let b = bundle ~index:0 in
+    Option.iter query ~f:(fun query ->
+      (* As main.ml's [find]: the first displayed row containing the query. *)
+      b.search_query <- query;
+      Array.findi viewport.rows ~f:(fun _ row ->
+        String.is_substring (String.lowercase row) ~substring:(String.lowercase query))
+      |> Option.iter ~f:(fun (index, _) -> b.search_match <- Some (viewport.rows, index)));
+    let view =
+      Host_view.render_bundle_artifact
+        host
+        ~width
+        ~height
+        b
+        ~describe
+        ~truncated:false
+        viewport
+    in
+    appearance, layout.preview, view
+  ;;
+
+  let print_view view =
+    Host_view.plain_text view
+    |> String.split_lines
+    |> List.iter ~f:(fun line -> print_endline (String.rstrip line))
+  ;;
+
+  let%expect_test "minified JSON shows indented, highlighted and counted by display line" =
+    let text = Artifact_view.Path_text.create ~name:"manifest.json" minified in
+    let appearance, pane, view = render ~text ~width:80 ~height:14 () in
+    print_view view;
+    [%expect {|
+      preparation bundle · attempt attempt-1
+      Bundle: sha256:feed
+      ╭ files 1/3 ─────────────╮ ╭ preview · manifest.json ──────────────────────────╮
+      │> manifest.json         │ │ Bundle file · Lines 1–8 of 9 · formatted          │
+      │  rtl/top.v             │ │ {                                                 │
+      │  README.txt            │ │   "name": "core",                                 │
+      │                        │ │   "sizes": [                                      │
+      │                        │ │     1,                                            │
+      │                        │ │     -1.5e+10                                      │
+      │                        │ │   ],                                              │
+      │                        │ │   "ok": true,                                     │
+      │                        │ │   "empty": {}                                     │
+      ╰────────────────────────╯ ╰───────────────────────────────────────────────────╯
+      Esc back | Tab/h/l focus | j/k scroll | gg/G | / find | n/N next | p raw
+      |}];
+    print_rows appearance pane view ~rows:4;
+    [%expect {|
+      {
+      u................................................
+        "name": "core",
+      ..wwwwwwu.ssssssu................................
+        "sizes": [
+      ..wwwwwwwu.u.....................................
+          1,
+      ....nu...........................................
+      |}]
+  ;;
+
+  let%expect_test "search lands on formatted lines" =
+    let text = Artifact_view.Path_text.create ~name:"manifest.json" minified in
+    let appearance, pane, view = render ~query:"-1.5" ~text ~width:80 ~height:14 () in
+    print_rows appearance pane view ~rows:6 ~selected:[ 4 ];
+    [%expect {|
+      {
+      u................................................
+        "name": "core",
+      ..wwwwwwu.ssssssu................................
+        "sizes": [
+      ..wwwwwwwu.u.....................................
+          1,
+      ....nu...........................................
+          -1.5e+10
+      ....MMMMkkkk
+        ],
+      ..uu.............................................
+      |}]
+  ;;
+
+  let%expect_test "p toggles to the raw text and back" =
+    let text = Artifact_view.Path_text.create ~name:"manifest.json" minified in
+    assert (Artifact_view.Path_text.toggle_format text);
+    let _, _, view = render ~text ~width:80 ~height:8 () in
+    print_view view;
+    [%expect {|
+      preparation bundle · attempt attempt-1
+      Bundle: sha256:feed
+      ╭ files 1/3 ─────────────╮ ╭ preview · manifest.json ──────────────────────────╮
+      │> manifest.json         │ │ Bundle file · Lines 1–2 of 2                      │
+      │  rtl/top.v             │ │ {"name":"core","sizes":[1,-1.5e+10],"ok":true,"em │
+      │  README.txt            │ │ pty":{}}                                          │
+      ╰────────────────────────╯ ╰───────────────────────────────────────────────────╯
+      Esc back | Tab/h/l focus | j/k scroll | gg/G | / find | n/N next | p format
+      |}];
+    assert (Artifact_view.Path_text.toggle_format text);
+    let _, _, view = render ~text ~width:80 ~height:8 () in
+    print_view view;
+    [%expect {|
+      preparation bundle · attempt attempt-1
+      Bundle: sha256:feed
+      ╭ files 1/3 ─────────────╮ ╭ preview · manifest.json ──────────────────────────╮
+      │> manifest.json         │ │ Bundle file · Lines 1–2 of 9 · formatted          │
+      │  rtl/top.v             │ │ {                                                 │
+      │  README.txt            │ │   "name": "core",                                 │
+      ╰────────────────────────╯ ╰───────────────────────────────────────────────────╯
+      Esc back | Tab/h/l focus | j/k scroll | gg/G | / find | n/N next | p raw
+      |}]
+  ;;
+
+  let%expect_test "pretty, non-JSON and invalid files are shown as written" =
+    List.iter
+      [ "manifest.json", "{\n  \"a\": 1\n}"
+      ; "notes.txt", minified
+      ; "broken.json", {|{"a":1,,"b":2}|}
+      ]
+      ~f:(fun (name, content) ->
+        let text = Artifact_view.Path_text.create ~name content in
+        assert (not (Artifact_view.Path_text.toggle_format text));
+        let host = host Appearance.Scheme.silver_dark in
+        let appearance = H.effective_appearance host in
+        let pane = Artifact_view.Path_text.layout ~appearance ~width:60 ~height:6 in
+        let viewport = Artifact_view.Path_text.pane_viewport text pane in
+        Host_view.render_path_artifact
+          host
+          ~width:60
+          ~height:6
+          ~label:name
+          ~preparation:true
+          ~truncated:false
+          viewport
+        |> print_view);
+    [%expect {|
+      preparation bundle artifact
+      ╭ manifest.json ───────────────────────────────────────────╮
+      │ Lines 1–1 of 3                                           │
+      │ {                                                        │
+      ╰──────────────────────────────────────────────────────────╯
+      Esc back | j/k scroll | PgUp/PgDn page | Home/End
+      preparation bundle artifact
+      ╭ notes.txt ───────────────────────────────────────────────╮
+      │ Lines 1–1 of 2                                           │
+      │ {"name":"core","sizes":[1,-1.5e+10],"ok":true,"empty":{} │
+      ╰──────────────────────────────────────────────────────────╯
+      Esc back | j/k scroll | PgUp/PgDn page | Home/End
+      preparation bundle artifact
+      ╭ broken.json ─────────────────────────────────────────────╮
+      │ Lines 1–1 of 1                                           │
+      │ {"a":1,,"b":2}                                           │
+      ╰──────────────────────────────────────────────────────────╯
+      Esc back | j/k scroll | PgUp/PgDn page | Home/End
+      |}]
+  ;;
+
+  let%expect_test "a cut-off minified file is formatted best-effort and says so" =
+    let text =
+      Artifact_view.Path_text.create ~name:"manifest.json" {|{"a":[1,2],"b":{"c":"cut|}
+    in
+    let host = host Appearance.Scheme.silver_light in
+    let appearance = H.effective_appearance host in
+    let pane = Artifact_view.Path_text.layout ~appearance ~width:60 ~height:12 in
+    let viewport = Artifact_view.Path_text.pane_viewport text pane in
+    Host_view.render_path_artifact
+      host
+      ~width:60
+      ~height:12
+      ~label:"manifest.json"
+      ~preparation:true
+      ~truncated:true
+      viewport
+    |> print_view;
+    [%expect {|
+      preparation bundle artifact
+      ╭ manifest.json ───────────────────────────────────────────╮
+      │ Lines 1–7 of 7 · formatted (incomplete) · Truncated at 1 │
+      │ {                                                        │
+      │   "a": [                                                 │
+      │     1,                                                   │
+      │     2                                                    │
+      │   ],                                                     │
+      │   "b": {                                                 │
+      │     "c": "cut                                            │
+      ╰──────────────────────────────────────────────────────────╯
+      Esc back | j/k scroll | PgUp/PgDn page | Home/End | p raw
+      |}]
+  ;;
+end
