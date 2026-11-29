@@ -4150,6 +4150,459 @@ let inspector_breadcrumb host ~width rows =
   | _ -> rows
 ;;
 
+(* Full-area artifact inspectors reuse workspace tile chrome: a heading row carrying the
+   breadcrumb, panes framed by [Panel] whose border takes the Focus role when focused and
+   Border otherwise, lowercase host titles, and a muted " | " hint row. *)
+let inspector_heading host ~width text =
+  let appearance = H.effective_appearance host in
+  lines
+    ~appearance
+    ~role:Heading
+    ~width
+    ~height:1
+    (inspector_breadcrumb host ~width [ fit_label ~width text ])
+;;
+
+let inspector_hints host ~width ?(role = Role.Muted) text =
+  lines ~appearance:(H.effective_appearance host) ~role ~width ~height:1 [ text ]
+;;
+
+let inspector_pane appearance ~focused ~title (pane : Artifact_view.Pane.t) content =
+  let g = pane.geometry in
+  let title = if studio appearance then "[ " ^ title ^ " ]" else title in
+  let title_attrs =
+    if focused && g.border = 0
+    then workspace_focus_attrs appearance Heading
+    else Role.attrs appearance Heading
+  in
+  let content, title =
+    if g.border > 0
+    then
+      ( content
+      , View.text
+          ~attrs:title_attrs
+          (fit_label ~width:(Int.max 0 (g.inner_width - 2)) (Artifact_view.safe title)) )
+    else
+      ( View.vcat
+          [ View.text
+              ~attrs:title_attrs
+              (fit_label ~width:g.content_width (Artifact_view.safe title))
+            |> box ~width:g.content_width ~height:1
+            |> colored appearance Foreground
+          ; content
+          ]
+      , View.none )
+  in
+  Panel.render
+    appearance
+    ~attrs:(Role.attrs appearance (if focused then Focus else Border))
+    ~title
+    ~geometry:g
+    ~width:pane.width
+    ~height:pane.height
+    content
+  |> colored appearance Foreground
+  |> box ~width:pane.width ~height:pane.height
+;;
+
+let artifact_line_status ~truncated (viewport : Artifact_view.Path_text.viewport) =
+  let total = Array.length viewport.rows in
+  (if total = 0
+   then "Empty artifact"
+   else if viewport.visible = 0
+   then sprintf "%d lines" total
+   else
+     sprintf
+       "Lines %d–%d of %d"
+       (viewport.scroll + 1)
+       (Int.min total (viewport.scroll + viewport.visible))
+       total)
+  ^ if truncated then " · Truncated at 1 MiB" else ""
+;;
+
+(* Syntax tokens take the palette slot the embedded editor gives their category
+   ([Syntax_highlight.color]) over the row's backdrop. *)
+let syntax_attrs (appearance : Appearance.t) ~role category =
+  let palette = Appearance.Scheme.palette appearance.scheme in
+  [ Attr.fg (Role.color (Syntax_highlight.color palette category))
+  ; Attr.bg (Role.backdrop appearance role)
+  ]
+  @
+  match role with
+  | Role.Selection -> [ Attr.bold ]
+  | _ -> if Syntax_highlight.bold category then [ Attr.bold ] else []
+;;
+
+(* A status row, then the visible text. [language] colours tokens (spans of the logical
+   line clipped to each wrapped row; only painted rows are lexed); [query] occurrences
+   take the Matched role over them; [current] is the row the last search landed on and
+   owns the Selection backdrop, as a selected palette command does. *)
+let artifact_text_view
+  appearance
+  ~(pane : Artifact_view.Pane.t)
+  ~status:(status_role, status)
+  ?(query = "")
+  ?current
+  ?language
+  (viewport : Artifact_view.Path_text.viewport)
+  =
+  let width = Artifact_view.Pane.text_width pane in
+  let row index text =
+    let absolute = viewport.scroll + index in
+    let role =
+      if Option.exists current ~f:(Int.equal absolute) then Role.Selection else Foreground
+    in
+    let attrs = Role.attrs appearance role in
+    let match_attrs =
+      Role.attrs appearance Matched @ [ Attr.bg (Role.backdrop appearance role) ]
+    in
+    let syntax =
+      Option.value_map language ~default:[] ~f:(fun language ->
+        Artifact_view.Path_text.row_spans viewport ~language absolute)
+    in
+    Syntax_highlight.segments
+      text
+      ~syntax
+      ~matches:(Artifact_view.Bundle.occurrences ~query text)
+    |> List.map ~f:(fun ((style : Syntax_highlight.Style.t), text) ->
+      let attrs =
+        match style with
+        | Plain -> attrs
+        | Match -> match_attrs
+        | Syntax category -> syntax_attrs appearance ~role category
+      in
+      View.text ~attrs text)
+    |> View.hcat
+    |> box ~width ~height:1
+    |> colored appearance role
+  in
+  View.vcat
+    (lines ~appearance ~role:status_role ~width ~height:1 [ status ]
+     :: List.mapi (Artifact_view.Path_text.visible_rows viewport) ~f:row)
+  |> box ~width ~height:(Artifact_view.Pane.rows pane)
+  |> colored appearance Foreground
+;;
+
+let render_path_artifact
+  host
+  ~width
+  ~height
+  ~label
+  ~preparation
+  ~truncated
+  (viewport : Artifact_view.Path_text.viewport)
+  =
+  let appearance = H.effective_appearance host in
+  let pane = Artifact_view.Path_text.layout ~appearance ~width ~height in
+  let body =
+    artifact_text_view
+      appearance
+      ~pane
+      ~status:((if truncated then Warning else Muted), artifact_line_status ~truncated viewport)
+      ?language:(Syntax_highlight.Language.of_name label)
+      viewport
+    |> inspector_pane appearance ~focused:true ~title:label pane
+  in
+  View.vcat
+    [ inspector_heading
+        host
+        ~width
+        (if preparation then "preparation bundle artifact" else "rtl artifact")
+    ; body
+    ; inspector_hints
+        host
+        ~width
+        "Esc back | j/k scroll | PgUp/PgDn page | Home/End"
+    ]
+  |> box ~width ~height
+  |> colored appearance Background
+;;
+
+let bundle_hint_text (bundle : Artifact_view.Bundle.t) =
+  match bundle.search_edit, bundle.search_notice with
+  | Some query, _ -> Role.Focus, "FIND INPUT | Enter search | Esc cancel | /" ^ Artifact_view.safe query
+  | None, Some notice ->
+    ( (if String.is_prefix notice ~prefix:"No match" then Warning else Muted)
+    , Artifact_view.safe notice )
+  | None, None ->
+    (match bundle.focus with
+     | Files ->
+       Muted, "Esc back | Tab/h/l focus | j/k select | gg/G | Ctrl-d/u | Enter open"
+     | Preview ->
+       Muted, "Esc back | Tab/h/l focus | j/k scroll | gg/G | Ctrl-d/u | / find | n/N next")
+;;
+
+let render_bundle_artifact host ~width ~height
+    (bundle : Artifact_view.Bundle.t) ~describe ~truncated
+    (viewport : Artifact_view.Path_text.viewport) =
+  let appearance = H.effective_appearance host in
+  let width = Int.max 1 width
+  and height = Int.max 1 height in
+  let layout = Artifact_view.Bundle.layout ~appearance ~width ~height in
+  let files_pane = layout.files
+  and preview_pane = layout.preview in
+  let count = Array.length bundle.artifacts in
+  let capacity = Artifact_view.Bundle.files_capacity layout in
+  let first =
+    List_viewport.reveal ~top:bundle.files_top ~index:bundle.index ~length:count ~capacity
+  in
+  bundle.files_top <- first;
+  let files_focused = Poly.equal bundle.focus Files in
+  let list_width = files_pane.geometry.content_width in
+  let files =
+    List.init (Int.max 0 (Int.min capacity (count - first))) ~f:(fun i ->
+      let index = first + i in
+      let name, _ = describe bundle.artifacts.(index) in
+      let selected = index = bundle.index in
+      let text =
+        (if selected then "> " else "  ")
+        ^ fit_label ~width:(Int.max 0 (list_width - 2)) (Artifact_view.safe name)
+      in
+      if selected && files_focused
+      then lines ~appearance ~role:Selection ~width:list_width ~height:1 [ text ]
+      else if selected
+      then
+        View.text ~attrs:(Role.attrs appearance Foreground @ [ Attr.bold ]) text
+        |> box ~width:list_width ~height:1
+        |> colored appearance Foreground
+      else lines ~appearance ~width:list_width ~height:1 [ text ])
+    |> View.vcat
+    |> box ~width:list_width ~height:capacity
+    |> inspector_pane
+         appearance
+         ~focused:files_focused
+         ~title:(sprintf "files %d/%d" (Int.min count (bundle.index + 1)) count)
+         files_pane
+  in
+  let name, kind = describe (Artifact_view.Bundle.selected bundle) in
+  let status =
+    if bundle.loading
+    then Role.Muted, "Loading…"
+    else (
+      match bundle.error with
+      | Some message -> Failure, "Error: " ^ Artifact_view.safe message
+      | None ->
+        ( (if truncated then Warning else Muted)
+        , Artifact_view.safe kind ^ " · " ^ artifact_line_status ~truncated viewport ))
+  in
+  let preview =
+    artifact_text_view
+      appearance
+      ~pane:preview_pane
+      ~status
+      ~query:(Artifact_view.safe bundle.search_query)
+      ?current:(Artifact_view.Bundle.match_index bundle viewport)
+      ?language:(Syntax_highlight.Language.of_name name)
+      viewport
+    |> inspector_pane
+         appearance
+         ~focused:(not files_focused)
+         ~title:("preview · " ^ name)
+         preview_pane
+  in
+  let place (pane : Artifact_view.Pane.t) view =
+    View.pad ~l:pane.x ~t:(pane.y - Artifact_view.Bundle.header_rows) view
+  in
+  let body =
+    View.zcat [ place files_pane files; place preview_pane preview ]
+    |> box ~width ~height:(height - Artifact_view.Bundle.header_rows - 1)
+    |> colored appearance Background
+  in
+  let hint_role, hints = bundle_hint_text bundle in
+  View.vcat
+    [ inspector_heading
+        host
+        ~width
+        ("preparation bundle · attempt " ^ Artifact_view.safe bundle.attempt)
+    ; lines
+        ~appearance
+        ~role:Muted
+        ~width
+        ~height:1
+        [ fit_label ~width ("Bundle: " ^ Artifact_view.safe bundle.identity) ]
+    ; body
+    ; inspector_hints host ~width ~role:hint_role hints
+    ]
+  |> box ~width ~height
+  |> colored appearance Background
+;;
+
+(* Hints name only keys that currently work; an unavailable export key is explained in
+   the pane status row instead. *)
+let reports_hint_text (view : Artifact_view.t) =
+  let exports =
+    List.filter_map (Artifact_view.export_controls view) ~f:(fun control ->
+      Option.some_if
+        control.available
+        (match control.key with
+         | "x" -> "x export text"
+         | key -> key ^ " export binary"))
+  in
+  match view.reading with
+  | None ->
+    String.concat
+      ~sep:" | "
+      ((if List.is_empty view.catalog then [] else [ "Enter read"; "j/k select" ])
+       @ exports
+       @ [ "Esc close" ])
+  | Some r ->
+    let next =
+      Option.exists r.page ~f:(fun p -> not p.eof) && Option.is_none view.error
+    and previous = not (List.is_empty r.previous) in
+    let paging =
+      match next, previous with
+      | true, true -> [ "n/p page" ]
+      | true, false -> [ "n next page" ]
+      | false, true -> [ "p previous page" ]
+      | false, false -> []
+    in
+    String.concat
+      ~sep:" | "
+      ([ "j/k scroll" ] @ paging @ [ "Enter reread" ] @ exports
+       @ [ "Esc back"; "Space c x close" ])
+;;
+
+let reports_unavailable (view : Artifact_view.t) =
+  List.filter_map (Artifact_view.export_controls view) ~f:(fun control ->
+    Option.some_if (not control.available) (control.key ^ " " ^ control.label))
+;;
+
+(* Catalog rows match the bundle Files list: the "> " marker and the Selection role on the
+   selected entry, with kind and size right-aligned in the muted role. *)
+let reports_catalog appearance (view : Artifact_view.t) (pane : Artifact_view.Pane.t) =
+  let width = pane.geometry.content_width in
+  let capacity = Int.max 0 (Artifact_view.Pane.rows pane - 1) in
+  let count = List.length view.catalog in
+  let status =
+    if count = 0
+    then "No catalog entries received for this exact run"
+    else
+      String.concat
+        ~sep:" · "
+        (sprintf "%d of ≤%d entries" count Artifact_view.catalog_limit
+         :: reports_unavailable view)
+  in
+  let first = Int.max 0 (view.selected - Int.max 1 capacity + 1) in
+  let entry index (a : Asic_artifact.Reference.t) =
+    let selected = index = view.selected in
+    let suffix = Artifact_view.safe a.kind ^ " · " ^ Int.to_string a.size ^ " bytes" in
+    let suffix_width = Int.min (Int.max 0 ((width - 2) / 2)) (cell_width suffix) in
+    let suffix = fit_label ~width:suffix_width suffix in
+    let label_width = Int.max 0 (width - 2 - suffix_width - 1) in
+    let label = fit_label ~width:label_width (Artifact_view.safe a.label) in
+    let label =
+      (if selected then "> " else "  ")
+      ^ label
+      ^ String.make (Int.max 0 (label_width - cell_width label) + 1) ' '
+    in
+    let text role text = View.text ~attrs:(Role.attrs appearance role) text in
+    (if selected
+     then View.hcat [ text Selection label; text Selection suffix ]
+     else View.hcat [ text Foreground label; text Muted suffix ])
+    |> box ~width ~height:1
+    |> colored appearance (if selected then Selection else Foreground)
+  in
+  lines ~appearance ~role:Muted ~width ~height:1 [ "  " ^ status ]
+  :: (List.drop view.catalog first |> Fn.flip List.take capacity
+      |> List.mapi ~f:(fun i a -> entry (first + i) a))
+  |> View.vcat
+  |> box ~width ~height:(Artifact_view.Pane.rows pane)
+  |> colored appearance Foreground
+;;
+
+(* The reader matches the bundle Preview: one status row, then the text through the same
+   per-line renderer. *)
+let reports_reader appearance (view : Artifact_view.t) (r : Artifact_view.reading)
+    (pane : Artifact_view.Pane.t) =
+  let rows =
+    Array.of_list (Artifact_view.page_lines view ~width:(Artifact_view.Pane.text_width pane))
+  in
+  let visible = Artifact_view.Pane.text_rows pane in
+  let viewport : Artifact_view.Path_text.viewport =
+    { rows
+    ; visible
+    ; maximum = Int.max 0 (Array.length rows - Int.max 1 visible)
+    ; scroll = view.scroll
+    }
+  in
+  let position =
+    sprintf
+      "Offset %d · %s"
+      r.offset
+      (Option.value_map r.page ~default:"waiting for bounded page" ~f:(fun p ->
+         sprintf "next %d · EOF %b" p.next_offset p.eof))
+  in
+  let detail =
+    match view.error, r.page with
+    | Some _, _ -> []
+    | None, None -> [ "Loading text/metadata (binary content is not decoded locally)" ]
+    | None, Some p when String.is_empty p.text ->
+      [ "No text returned (empty or non-text artifact)" ]
+    | None, Some _ -> [ artifact_line_status ~truncated:false viewport ]
+  in
+  let status =
+    String.concat
+      ~sep:" · "
+      (* Only the text-export reason belongs to the reader; the catalog explains b. *)
+      ((Artifact_view.safe r.artifact.kind
+        :: List.filter (reports_unavailable view) ~f:(String.is_prefix ~prefix:"x "))
+       @ (position :: detail))
+  in
+  artifact_text_view
+    appearance
+    ~pane
+    ~status:((if Option.is_some view.error then Failure else Muted), status)
+    viewport
+;;
+
+let render_host_artifact host (view : Artifact_view.t) ~width ~height =
+  let appearance = H.effective_appearance host in
+  let width = Int.max 1 width
+  and height = Int.max 1 height in
+  let view = Artifact_view.clamp ~appearance view ~width ~height in
+  let pane = Artifact_view.reports_layout ~appearance ~width ~height view in
+  let row role text = lines ~appearance ~role ~width ~height:1 [ fit_label ~width text ] in
+  let notices =
+    List.map (Artifact_view.notice_rows view ~width) ~f:(row Warning)
+    @ Option.to_list
+        (Option.map view.error ~f:(fun e -> row Failure ("Error: " ^ Artifact_view.safe e)))
+  in
+  let identity, body =
+    match view.reading with
+    | None ->
+      ( []
+      , reports_catalog appearance view pane
+        |> inspector_pane
+             appearance
+             ~focused:true
+             ~title:
+               (sprintf
+                  "artifacts %d/%d"
+                  (Int.min (List.length view.catalog) (view.selected + 1))
+                  (List.length view.catalog))
+             pane )
+    | Some r ->
+      ( [ row Muted ("Daemon-host path: " ^ Artifact_view.safe r.artifact.path)
+        ; row
+            Muted
+            (sprintf
+               "Attempt: %s · SHA256: %s · %d bytes"
+               (Artifact_view.safe r.artifact.terminal_attempt)
+               (Artifact_view.safe r.artifact.sha256)
+               r.artifact.size)
+        ]
+      , reports_reader appearance view r pane
+        |> inspector_pane appearance ~focused:true ~title:r.artifact.label pane )
+  in
+  View.vcat
+    ([ inspector_heading host ~width ("reports/artifacts · run " ^ view.run.id) ]
+     @ notices
+     @ identity
+     @ [ body; inspector_hints host ~width (reports_hint_text view) ])
+  |> box ~width ~height
+  |> colored appearance Background
+;;
+
 (** Main-window hints name only controls that work on the focused view. Timing panes own
     their keys (q does not exit there), and an open reader names its explicit close. *)
 let main_hint_text ?(editor_companion_focused = false) host =
@@ -4323,15 +4776,7 @@ let render_workspace
   in
   match Option.bind (H.focused host) ~f:(artifact_inspector host) with
   | None -> frame
-  | Some view ->
-    lines
-      ~appearance
-      ~role:Surface
-      ~width
-      ~height
-      (Artifact_view.rows view ~width ~height |> inspector_breadcrumb host ~width)
-    |> colored appearance Surface
-    |> box ~width:dimensions.width ~height:dimensions.height
+  | Some view -> render_host_artifact host view ~width ~height
 ;;
 
 let quit_geometry ~hints ({ Dimensions.width; height } : Dimensions.t) =
@@ -12118,3 +12563,486 @@ let%test_unit "production selection catalog promotes original runnable identitie
       else assert (String.equal reason "no artifact selected")
     | _ -> assert false)
 ;;
+
+module Bundle_explorer_test = struct
+  let artifacts = [| "manifest.json"; "metadata/config.json"; "src/config.json" |]
+
+  let bundle ?(focus = Artifact_view.Bundle.Files) ?(index = 2) () : Artifact_view.Bundle.t =
+    { attempt = "attempt-7"
+    ; identity = "sha256:4f1c"
+    ; project = Project_id.of_string "project"
+    ; artifacts = Array.map artifacts ~f:Artifact_id.of_string
+    ; index
+    ; files_top = 0
+    ; focus
+    ; loading = false
+    ; error = None
+    ; generation = 0
+    ; awaiting_g = false
+    ; search_edit = None
+    ; search_query = ""
+    ; search_notice = None
+    ; search_match = None
+    }
+  ;;
+
+  let content =
+    "{\"comment\": \"Published ASIC config\"}\n"
+    ^ String.concat (List.init 12 ~f:(sprintf "Preview line %03d\n"))
+  ;;
+
+  let host preset =
+    let host, _, _ = refinement_fixture P.Overview.definition in
+    { host with
+      appearance = { Appearance.default with preset; scheme = Slate }
+    ; main_hints = false
+    }
+  ;;
+
+  let render ?(preset = Appearance.Preset.Instrument) ?(text = Artifact_view.Path_text.create content) ~width ~height bundle =
+    let host = host preset in
+    let appearance = H.effective_appearance host in
+    let layout = Artifact_view.Bundle.layout ~appearance ~width ~height in
+    let viewport = Artifact_view.Path_text.pane_viewport text layout.preview in
+    let describe id = Artifact_id.to_string id, "Published config" in
+    ( appearance
+    , layout
+    , viewport
+    , render_bundle_artifact host ~width ~height bundle ~describe ~truncated:false viewport )
+  ;;
+
+  let print view =
+    plain_text view
+    |> String.split_lines
+    |> List.iter ~f:(fun line -> print_endline (String.rstrip line))
+  ;;
+
+  (* Border cell colors: the focused pane borrows the Focus role, as workspace tiles do. *)
+  let border_role appearance view ~x ~y =
+    let cell = ansi_cell view ~x ~y in
+    let expected role =
+      ansi_cell (View.text ~attrs:(Role.attrs appearance role) "╭") ~x:0 ~y:0
+    in
+    if String.equal cell (expected Focus)
+    then "Focus"
+    else if String.equal cell (expected Border)
+    then "Border"
+    else "other"
+  ;;
+
+  let%expect_test "wide explorer: framed side-by-side panes with focus on the border" =
+    let appearance, layout, _, view = render ~width:80 ~height:12 (bundle ()) in
+    print view;
+    [%expect
+      {|
+      preparation bundle · attempt attempt-7
+      Bundle: sha256:4f1c
+      ╭ files 3/3 ─────────────╮ ╭ preview · src/config.json ────────────────────────╮
+      │  manifest.json         │ │ Published config · Lines 1–6 of 13                │
+      │  metadata/config.json  │ │ {"comment": "Published ASIC config"}              │
+      │> src/config.json       │ │ Preview line 000                                  │
+      │                        │ │ Preview line 001                                  │
+      │                        │ │ Preview line 002                                  │
+      │                        │ │ Preview line 003                                  │
+      │                        │ │ Preview line 004                                  │
+      ╰────────────────────────╯ ╰───────────────────────────────────────────────────╯
+      Esc back | Tab/h/l focus | j/k select | gg/G | Ctrl-d/u | Enter open
+      |}];
+    print_s
+      [%sexp
+        (border_role appearance view ~x:0 ~y:2 : string)
+      , (border_role appearance view ~x:layout.preview.x ~y:2 : string)];
+    [%expect {| (Focus Border) |}];
+    let appearance, _, _, view =
+      render ~width:80 ~height:12 (bundle ~focus:Preview ())
+    in
+    print_s
+      [%sexp
+        (border_role appearance view ~x:0 ~y:2 : string)
+      , (border_role appearance view ~x:layout.preview.x ~y:2 : string)];
+    [%expect {| (Border Focus) |}]
+  ;;
+
+  let%expect_test "narrow explorer stacks the panes and keeps one geometry for paging" =
+    let _, layout, viewport, view =
+      render ~width:40 ~height:16 (bundle ~index:1 ~focus:Preview ())
+    in
+    print view;
+    [%expect
+      {|
+      preparation bundle · attempt attempt-7
+      Bundle: sha256:4f1c
+      ╭ files 2/3 ───────────────────────────╮
+      │  manifest.json                       │
+      │> metadata/config.json                │
+      ╰──────────────────────────────────────╯
+      ╭ preview · metadata/config.json ──────╮
+      │ Published config · Lines 1–6 of 13   │
+      │ {"comment": "Published ASIC config"} │
+      │ Preview line 000                     │
+      │ Preview line 001                     │
+      │ Preview line 002                     │
+      │ Preview line 003                     │
+      │ Preview line 004                     │
+      ╰──────────────────────────────────────╯
+      Esc back | Tab/h/l focus | j/k scroll |
+      |}];
+    print_s
+      [%sexp
+        { stacked = (layout.stacked : bool)
+        ; files_capacity = (Artifact_view.Bundle.files_capacity layout : int)
+        ; text_rows = (viewport.visible : int)
+        ; text_width = (Artifact_view.Pane.text_width layout.preview : int)
+        }];
+    [%expect {| ((stacked true) (files_capacity 2) (text_rows 6) (text_width 36)) |}]
+  ;;
+
+  let%expect_test "selection takes the Selection role only in the focused list" =
+    let row_attrs focus =
+      let appearance, _, _, view = render ~width:80 ~height:12 (bundle ~focus ()) in
+      let expected role = ansi_cell (View.text ~attrs:(Role.attrs appearance role) ">") ~x:0 ~y:0 in
+      let cell = ansi_cell view ~x:1 ~y:5 in
+      String.equal cell (expected Selection), String.is_substring cell ~substring:">"
+    in
+    print_s [%sexp (row_attrs Files : bool * bool), (row_attrs Preview : bool * bool)];
+    [%expect {| ((true true) (false true)) |}]
+  ;;
+
+  let%expect_test "search highlights matches and marks the current match row" =
+    let text = Artifact_view.Path_text.create content in
+    let b = bundle ~focus:Preview () in
+    let host = host Instrument in
+    let appearance = H.effective_appearance host in
+    let layout = Artifact_view.Bundle.layout ~appearance ~width:80 ~height:12 in
+    let viewport = Artifact_view.Path_text.pane_viewport text layout.preview in
+    Artifact_view.Path_text.set_scroll text viewport 2;
+    let viewport = Artifact_view.Path_text.pane_viewport text layout.preview in
+    b.search_query <- "LINE 002";
+    b.search_match <- Some (viewport.rows, 3);
+    b.search_notice <- Some "/LINE 002";
+    let view =
+      render_bundle_artifact
+        host
+        ~width:80
+        ~height:12
+        b
+        ~describe:(fun id -> Artifact_id.to_string id, "Published config")
+        ~truncated:false
+        viewport
+    in
+    print view;
+    [%expect
+      {|
+      preparation bundle · attempt attempt-7
+      Bundle: sha256:4f1c
+      ╭ files 3/3 ─────────────╮ ╭ preview · src/config.json ────────────────────────╮
+      │  manifest.json         │ │ Published config · Lines 3–8 of 13                │
+      │  metadata/config.json  │ │ Preview line 001                                  │
+      │> src/config.json       │ │ Preview line 002                                  │
+      │                        │ │ Preview line 003                                  │
+      │                        │ │ Preview line 004                                  │
+      │                        │ │ Preview line 005                                  │
+      │                        │ │ Preview line 006                                  │
+      ╰────────────────────────╯ ╰───────────────────────────────────────────────────╯
+      /LINE 002
+      |}];
+    let x = layout.preview.x + 2 in
+    let cell x y = ansi_cell view ~x ~y in
+    let expected role text = ansi_cell (View.text ~attrs:role text) ~x:0 ~y:0 in
+    let selection = Role.attrs appearance Selection in
+    let matched bg = Role.attrs appearance Matched @ [ Attr.bg (Role.backdrop appearance bg) ] in
+    print_s
+      [%sexp
+        { prefix_is_selection = (String.equal (cell x 5) (expected selection "P") : bool)
+        ; match_is_matched =
+            (String.equal (cell (x + 8) 5) (expected (matched Selection) "l") : bool)
+        ; other_row_plain =
+            (String.equal (cell (x + 8) 4) (expected (Role.attrs appearance Foreground) "l") : bool)
+        }];
+    [%expect
+      {| ((prefix_is_selection true) (match_is_matched true) (other_row_plain true)) |}];
+    b.search_edit <- Some "line 0";
+    let view =
+      render_bundle_artifact host ~width:80 ~height:12 b
+        ~describe:(fun id -> Artifact_id.to_string id, "Published config")
+        ~truncated:false viewport
+    in
+    print_endline (List.last_exn (String.split_lines (plain_text view)) |> String.rstrip);
+    [%expect {| FIND INPUT | Enter search | Esc cancel | /line 0 |}]
+  ;;
+
+  let%expect_test "unframed presets keep titles in the panes and underline the focus" =
+    let _, _, _, view =
+      render ~preset:Minimal ~width:80 ~height:8 (bundle ())
+    in
+    print view;
+    [%expect {|
+      preparation bundle · attempt attempt-7
+      Bundle: sha256:4f1c
+      files 3/3                   preview · src/config.json
+        manifest.json             Published config · Lines 1–3 of 13
+        metadata/config.json      {"comment": "Published ASIC config"}
+      > src/config.json           Preview line 000
+                                  Preview line 001
+      Esc back | Tab/h/l focus | j/k select | gg/G | Ctrl-d/u | Enter open
+      |}]
+  ;;
+
+  let%expect_test "single-file artifact uses the same framed pane and hint row" =
+    let host = host Instrument in
+    let appearance = H.effective_appearance host in
+    let text = Artifact_view.Path_text.create content in
+    let pane = Artifact_view.Path_text.layout ~appearance ~width:50 ~height:8 in
+    let viewport = Artifact_view.Path_text.pane_viewport text pane in
+    render_path_artifact host ~width:50 ~height:8 ~label:"rtl/top.v" ~preparation:false
+      ~truncated:true viewport
+    |> print;
+    [%expect {|
+      rtl artifact
+      ╭ rtl/top.v ─────────────────────────────────────╮
+      │ Lines 1–3 of 13 · Truncated at 1 MiB           │
+      │ {"comment": "Published ASIC config"}           │
+      │ Preview line 000                               │
+      │ Preview line 001                               │
+      ╰────────────────────────────────────────────────╯
+      Esc back | j/k scroll | PgUp/PgDn page | Home/End
+      |}]
+  ;;
+end
+
+module Reports_inspector_test = struct
+  let run : Run_ref.t =
+    { backend = Backend_id.of_string "asic"; id = "run-42"; build = None; label = None }
+  ;;
+
+  let reference id label kind size : Asic_artifact.Reference.t =
+    { id
+    ; run
+    ; terminal_attempt = "attempt-a"
+    ; label
+    ; path = "/daemon/private/" ^ id
+    ; sha256 = "hash-" ^ id
+    ; size
+    ; kind
+    }
+  ;;
+
+  let catalog =
+    [ reference "timing" "Timing report" "text" 9000
+    ; reference "power" "Power report" "text" 1200
+    ; reference "gds" "Final GDS" "gds" 3_000_000
+    ]
+  ;;
+
+  let text = String.concat ~sep:"\n" (List.init 12 ~f:(sprintf "slack row %02d"))
+
+  let page ?(eof = true) (artifact : Asic_artifact.Reference.t) : Asic_artifact.Page.t =
+    { artifact_id = artifact.id
+    ; run
+    ; terminal_attempt = artifact.terminal_attempt
+    ; sha256 = artifact.sha256
+    ; offset = 0
+    ; limit = Artifact_view.limit
+    ; next_offset = String.length text
+    ; eof
+    ; text
+    ; error = None
+    }
+  ;;
+
+  let catalog_view ?(selected = 1) ?(viewer = true) () =
+    { (Artifact_view.create ~viewer_configured:viewer run) with catalog; selected }
+  ;;
+
+  let reader ?(scroll = 0) ?eof () =
+    let artifact = List.hd_exn catalog in
+    { (catalog_view ~selected:0 ()) with
+      reading = Some { artifact; offset = 0; previous = []; page = Some (page ?eof artifact) }
+    ; scroll
+    }
+  ;;
+
+  let render ?(preset = Appearance.Preset.Instrument) ~width ~height view =
+    let host = Bundle_explorer_test.host preset in
+    render_host_artifact host view ~width ~height
+  ;;
+
+  let print ?preset ~width ~height view =
+    Bundle_explorer_test.print (render ?preset ~width ~height view)
+  ;;
+
+  let%expect_test "catalog: framed list with the bundle Files selection and live hints" =
+    let view = catalog_view () in
+    let image = render ~width:72 ~height:9 view in
+    Bundle_explorer_test.print image;
+    [%expect {|
+      reports/artifacts · run run-42
+      ╭ artifacts 2/3 ───────────────────────────────────────────────────────╮
+      │  3 of ≤32 entries · b disabled (--artifact-binary-viewer)            │
+      │  Timing report                                      text · 9000 bytes│
+      │> Power report                                       text · 1200 bytes│
+      │  Final GDS                                        gds · 3000000 bytes│
+      │                                                                      │
+      ╰──────────────────────────────────────────────────────────────────────╯
+      Enter read | j/k select | x export text | Esc close
+      |}];
+    let appearance = H.effective_appearance (Bundle_explorer_test.host Instrument) in
+    let expected role = ansi_cell (View.text ~attrs:(Role.attrs appearance role) ">") ~x:0 ~y:0 in
+    print_s
+      [%sexp
+        (Bundle_explorer_test.border_role appearance image ~x:0 ~y:1 : string)
+      , (String.equal (ansi_cell image ~x:1 ~y:4) (expected Selection) : bool)];
+    [%expect {| (Focus true) |}];
+    (* Without viewers, x and b leave the hints and the status row says why. *)
+    print ~width:100 ~height:5 (catalog_view ~selected:2 ~viewer:false ());
+    [%expect {|
+      reports/artifacts · run run-42
+      ╭ artifacts 3/3 ───────────────────────────────────────────────────────────────────────────────────╮
+      │  3 of ≤32 entries · x disabled (--artifact-viewer) · b disabled (--artifact-binary-viewer)       │
+      ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+      Enter read | j/k select | Esc close
+      |}];
+    print ~width:60 ~height:5 { (catalog_view ()) with catalog = [] };
+    [%expect {|
+      reports/artifacts · run run-42
+      ╭ artifacts 0/0 ───────────────────────────────────────────╮
+      │  No catalog entries received for this exact run          │
+      ╰──────────────────────────────────────────────────────────╯
+      Esc close
+      |}]
+  ;;
+
+  let%expect_test "reader: identity rows, preview-style status and paging hints" =
+    print ~width:72 ~height:12 (reader ~scroll:2 ~eof:false ());
+    [%expect {|
+      reports/artifacts · run run-42
+      Daemon-host path: /daemon/private/timing
+      Attempt: attempt-a · SHA256: hash-timing · 9000 bytes
+      ╭ Timing report ───────────────────────────────────────────────────────╮
+      │ text · Offset 0 · next 155 · EOF false · Lines 3–7 of 12             │
+      │ slack row 02                                                         │
+      │ slack row 03                                                         │
+      │ slack row 04                                                         │
+      │ slack row 05                                                         │
+      │ slack row 06                                                         │
+      ╰──────────────────────────────────────────────────────────────────────╯
+      j/k scroll | n next page | Enter reread | x export text | Esc back | Spa
+      |}];
+    print ~width:72 ~height:9 { (reader ()) with error = Some "hash mismatch" };
+    [%expect {|
+      reports/artifacts · run run-42
+      Error: hash mismatch
+      Daemon-host path: /daemon/private/timing
+      Attempt: attempt-a · SHA256: hash-timing · 9000 bytes
+      ╭ Timing report ───────────────────────────────────────────────────────╮
+      │ text · Offset 0 · next 155 · EOF true                                │
+      │                                                                      │
+      ╰──────────────────────────────────────────────────────────────────────╯
+      j/k scroll | Enter reread | x export text | Esc back | Space c x close
+      |}]
+  ;;
+
+  let%expect_test "narrow reader wraps inside the pane and clamps to its rows" =
+    let appearance = H.effective_appearance (Bundle_explorer_test.host Instrument) in
+    let view = reader ~scroll:100 () in
+    let clamped = Artifact_view.clamp ~appearance view ~width:30 ~height:10 in
+    let pane = Artifact_view.reports_layout ~appearance ~width:30 ~height:10 clamped in
+    print_s
+      [%sexp
+        { scroll = (clamped.scroll : int)
+        ; text_width = (Artifact_view.Pane.text_width pane : int)
+        ; text_rows = (Artifact_view.Pane.text_rows pane : int)
+        }];
+    [%expect {| ((scroll 9) (text_width 26) (text_rows 3)) |}];
+    print ~width:30 ~height:10 view;
+    [%expect {|
+      reports/artifacts · run run-42
+      Daemon-host pat~private/timing
+      Attempt: attemp~g · 9000 bytes
+      ╭ Timing report ─────────────╮
+      │ text · Offset 0 · next 155 │
+      │ slack row 09               │
+      │ slack row 10               │
+      │ slack row 11               │
+      ╰────────────────────────────╯
+      j/k scroll | Enter reread | x
+      |}];
+    (* Input pages with the same geometry: one more Down stays at the last full page. *)
+    let state, _ =
+      Artifact_view.input ~appearance ~width:30 ~height:10 clamped Artifact_view.Down
+    in
+    print_s [%sexp ((Option.value_exn state).scroll : int)];
+    [%expect {| 9 |}]
+  ;;
+
+  let%expect_test "binary reader explains the unavailable text export" =
+    let artifact = List.nth_exn catalog 2 in
+    print
+      ~width:100
+      ~height:7
+      { (catalog_view ~selected:2 ()) with
+        reading =
+          Some
+            { artifact
+            ; offset = 0
+            ; previous = []
+            ; page = Some { (page artifact) with text = "" }
+            }
+      };
+    [%expect {|
+      reports/artifacts · run run-42
+      Daemon-host path: /daemon/private/gds
+      Attempt: attempt-a · SHA256: hash-gds · 3000000 bytes
+      ╭ Final GDS ───────────────────────────────────────────────────────────────────────────────────────╮
+      │ gds · x unavailable (non-text/over 16 MiB) · Offset 0 · next 155 · EOF true · No text returned ( │
+      ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+      j/k scroll | Enter reread | Esc back | Space c x close
+      |}]
+  ;;
+
+  let%expect_test "notices and errors take their own rows; Minimal drops the frame" =
+    let view =
+      { (catalog_view ()) with
+        external_notice = Some "viewer exited 1"
+      ; error = Some "catalog stale"
+      }
+    in
+    print ~width:72 ~height:9 view;
+    [%expect {|
+      reports/artifacts · run run-42
+      External view: viewer exited 1
+      Error: catalog stale
+      ╭ artifacts 2/3 ───────────────────────────────────────────────────────╮
+      │  3 of ≤32 entries · b disabled (--artifact-binary-viewer)            │
+      │  Timing report                                      text · 9000 bytes│
+      │> Power report                                       text · 1200 bytes│
+      ╰──────────────────────────────────────────────────────────────────────╯
+      Enter read | j/k select | x export text | Esc close
+      |}];
+    print ~preset:Minimal ~width:72 ~height:9 view;
+    [%expect {|
+      reports/artifacts · run run-42
+      External view: viewer exited 1
+      Error: catalog stale
+      artifacts 2/3
+        3 of ≤32 entries · b disabled (--artifact-binary-viewer)
+        Timing report                                        text · 9000 bytes
+      > Power report                                         text · 1200 bytes
+        Final GDS                                          gds · 3000000 bytes
+      Enter read | j/k select | x export text | Esc close
+      |}];
+    print ~preset:Minimal ~width:72 ~height:10 (reader ());
+    [%expect {|
+      reports/artifacts · run run-42
+      Daemon-host path: /daemon/private/timing
+      Attempt: attempt-a · SHA256: hash-timing · 9000 bytes
+       Timing report
+       text · Offset 0 · next 155 · EOF true · Lines 1–4 of 12
+       slack row 00
+       slack row 01
+       slack row 02
+       slack row 03
+      j/k scroll | Enter reread | x export text | Esc back | Space c x close
+      |}]
+  ;;
+end

@@ -43,6 +43,39 @@ def acceptance(t, check, http, runs, presets, args):
     def calls():
         path = root / 'preparation-calls.jsonl'
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    def check_artifact_appearance(screen, marker, *, light):
+        # Inspect the current reconstructed cells, including their SGR attributes.
+        # Matching the artifact text or any color elsewhere in the transcript would
+        # also pass with the old, terminal-default legacy rendering.
+        def luminance(color):
+            if not color.startswith('rgb:'):
+                return None
+            channels = [int(value) / 255 for value in color[4:].split(',')]
+            linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+                      for c in channels]
+            return sum(c * weight for c, weight in zip(linear, (.2126, .7152, .0722)))
+
+        def readable(attrs):
+            fg, bg, _, _ = attrs
+            ink, ground = luminance(fg), luminance(bg)
+            return (ink is not None and ground is not None and
+                    (ground > .5 if light else ground < .15) and
+                    (max(ink, ground) + .05) / (min(ink, ground) + .05) >= 4.5)
+
+        for text in ('files', 'preview', 'src/config.json', marker):
+            matches = screen.attrs_for(text)
+            check(len(matches) == 1 and all(readable(attrs) for attrs in matches[0]),
+                  f'{text!r} is readable on an explicit {"light" if light else "dark"} theme')
+
+        # Check opaque padding inside the artifact, not just the glyphs themselves.
+        rows = screen.lines()
+        content_y = next(y for y, row in enumerate(rows) if marker in row)
+        content_x = rows[content_y].index(marker)
+        _, padding_attrs = screen.cells[content_y + 1][content_x]
+        ground = luminance(padding_attrs[1])
+        check(screen.cells[content_y + 1][content_x][0] == ' ' and
+              ground is not None and (ground > .5 if light else ground < .15),
+              'Artifact unused space is painted with the active theme')
     timer_detail = False
     def checklist_time(label, status):
         nonlocal timer_detail
@@ -200,7 +233,13 @@ def acceptance(t, check, http, runs, presets, args):
     t.open_palette('Preparation ' + completed_id + ': artifact ' + artifact)
     t.capture('exact-artifact-palette', ['> Preparation ' + completed_id[:36], artifact[-32:]], ['No matching commands'])
     t.key(b'\r')
-    t.capture('bundle-artifact', ['PREPARATION BUNDLE ARTIFACT', 'Published ASIC config'])
+    t.capture('bundle-artifact', ['files', 'preview · src/config.json', '> src/config.json', 'manifest.json',
+                                  'metadata/config.json', 'src/config.json',
+                                  'Published ASIC config'], ['Distinct metadata config'])
+    t.key(b'k')
+    t.capture('palette-sibling-artifact', ['files', 'preview · metadata/config.json',
+                                          '> metadata/config.json', 'Distinct metadata config'],
+              ['Published ASIC config'])
     t.key(b'\x1b')
     (root / 'preparation-mode').write_text('fail')
     t.focus_view('preparation')
@@ -228,6 +267,89 @@ def acceptance(t, check, http, runs, presets, args):
     t.capture('prior-success-history', [completed_id])
     check(any(field(a, 'id') == completed_id and field(a, 'bundle') for a in field(snapshot(), 'history')),
           'Newest failure retains historical completed publication')
+    # Exercise the actual Preparation tile shortcut with an older successful
+    # attempt selected: the latest attempt has no bundle. The first published
+    # artifact is the manifest, distinct from the config opened via the palette.
+    # Two files share a basename but have entirely different contents.
+    manifest_marker = '"project":"frontend-fixture"'
+    metadata_marker = 'Distinct metadata config'
+    config_marker = 'Published ASIC config'
+    file_list = ['files', 'preview', 'manifest.json', 'metadata/config.json', 'src/config.json']
+    manifest_selection = ['> manifest.json', 'preview · manifest.json', manifest_marker]
+    metadata_selection = ['> metadata/config.json', 'preview · metadata/config.json', metadata_marker]
+    config_selection = ['> src/config.json', 'preview · src/config.json']
+    for scheme in ('Silver Light', 'Silver Dark'):
+        label = scheme.lower().replace(' ', '-')
+        t.choose_color_scheme(scheme)
+        before = t.capture(label + '-prior-success', [completed_id])
+        t.key(b'a')
+        t.capture(label + '-preparation-artifact', file_list + manifest_selection + [completed_id],
+                  [metadata_marker, config_marker])
+        t.key(b'j')
+        metadata = t.capture(label + '-sibling-metadata', file_list + metadata_selection,
+                             [manifest_marker, config_marker])
+        check_artifact_appearance(metadata, metadata_marker, light=scheme == 'Silver Light')
+        t.key(b'j')
+        t.capture(label + '-sibling-config', file_list + config_selection + [config_marker, 'Preview line 000'],
+                  [manifest_marker, metadata_marker])
+        t.key(b'k')
+        t.capture(label + '-sibling-previous', file_list + metadata_selection, [config_marker])
+        t.key(b'j')
+        t.key(b'\t')
+        t.key(b'G')
+        bottom = t.capture(label + '-preview-bottom', file_list + config_selection + ['Preview line 159'],
+                           [manifest_marker, metadata_marker, config_marker])
+        t.key(b'\x15')  # Ctrl-u
+        half_up = t.capture(label + '-preview-half-up', file_list + config_selection,
+                            ['Preview line 159', config_marker])
+        def visible_range(screen):
+            start, end, total = re.search(r'Lines (\d+)–(\d+) of (\d+)', screen.text()).groups()
+            return int(start), int(end), int(total)
+        start, end, total = visible_range(bottom)
+        up_start, up_end, up_total = visible_range(half_up)
+        check(end == total == up_total and start - up_start == (end - start + 1) // 2
+              and up_end - up_start == end - start,
+              'Ctrl-u scrolls the selected preview by half a viewport')
+        t.key(b'\x04')  # Ctrl-d
+        t.capture(label + '-preview-half-down', file_list + ['Preview line 159'])
+        t.key(b'g'); t.key(b'g')
+        t.capture(label + '-preview-top', file_list + [config_marker, 'Preview line 000'],
+                  ['Preview line 159'])
+        t.key(b'/'); t.key(b'cancel this search')
+        t.capture(label + '-preview-search-edit', file_list + ['/cancel this search'])
+        t.key(b'\x1b')
+        t.capture(label + '-preview-search-cancel', file_list + [config_marker],
+                  ['/cancel this search'])
+        for _ in range(6):
+            t.key(b'j')
+        t.capture(label + '-preview-line-down', file_list + ['Preview line 006'],
+                  [config_marker, 'Preview line 000', metadata_marker])
+        for _ in range(6):
+            t.key(b'k')
+        t.capture(label + '-preview-line-up', file_list + [config_marker, 'Preview line 000'])
+        t.resize(120, 35)
+        t.capture(label + '-resized-preview', file_list + config_selection + [config_marker, 'Preview line 000'])
+        t.key(b'h')
+        t.key(b'k')
+        t.capture(label + '-resized-return-to-files', file_list + metadata_selection,
+                  [config_marker])
+        t.key(b'j')
+        t.key(b'\r')
+        t.key(b'G')
+        t.capture(label + '-enter-preview-bottom', file_list + ['Preview line 159'], [config_marker])
+        t.key(b'\t')
+        t.key(b'k')
+        t.capture(label + '-tab-return-to-files', file_list + metadata_selection,
+                  ['Preview line 159', config_marker])
+        t.resize(60, 30)
+        t.capture(label + '-stacked-explorer', file_list + metadata_selection, [config_marker])
+        t.resize(180, 55)
+        t.capture(label + '-restored-width', file_list + metadata_selection, [config_marker])
+        t.key(b'\x1b')
+        returned = t.capture(label + '-artifact-escape', [completed_id],
+                             ['preparation bundle · attempt', metadata_marker])
+        check(returned.attrs_for(completed_id) == before.attrs_for(completed_id),
+              'Escape restores Preparation history selection and its appearance')
     (root / 'preparation-mode').write_text('hold')
     t.key(b'\x1b'); t.key(b'R')
     terminal('Emitting')

@@ -88,3 +88,30 @@ let%test_unit "embedded override ignores Silver previews and doesn't mutate eith
   assert (Theme.equal before (Option.value_exn (Theme.find "abyss")));
   assert (Theme.equal (inherited dark) (of_scheme dark))
 ;;
+
+let%test_unit "artifact preview syntax colours match the editor's syntax roles" =
+  let module Highlight = Terminal_presentation.Syntax_highlight in
+  (* Cobalt's own category-to-role folding; Punctuation is the preview's one deviation
+     (muted rather than plain foreground). *)
+  let role : Highlight.Category.t -> Theme.Role.t option = function
+    | Keyword -> Some Syntax_keyword
+    | String -> Some Syntax_string
+    | Number -> Some Syntax_number
+    | Comment -> Some Syntax_comment
+    | Type | Property -> Some Syntax_type
+    | Function -> Some Syntax_function
+    | Module -> Some Syntax_module
+    | Constructor | Constant | Escape -> Some Syntax_constant
+    | Variable | Operator -> Some Foreground
+    | Punctuation -> None
+  in
+  List.iter Scheme.all ~f:(fun scheme ->
+    let theme = of_scheme scheme in
+    let p = Scheme.palette scheme in
+    List.iter Highlight.Category.all ~f:(fun category ->
+      Option.iter (role category) ~f:(fun role ->
+        assert (
+          Poly.equal
+            (Theme.color theme role)
+            (Palette.channels (Highlight.color p category))))))
+;;

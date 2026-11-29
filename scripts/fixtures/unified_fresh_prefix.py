@@ -118,8 +118,12 @@ def main(*, prepare=prepared_input):
         print(compact(receipt), flush=True)
     elif role == 'provider':
         event(root, 'provider-call', argv=args)
+        # Retained demo runs have observation.json; newly admitted physical
+        # runs use inspection.json. Keep their evidence readers with the
+        # fixture that generated the corresponding execution.
         historical = (args[:1] == ['observation'] and (Path(args[2]) / 'observation.json').exists()) or (
-            args[:1] == ['report'] and (Path(args[1]).parent / 'observation.json').exists())
+            args[:1] in (['report'], ['inspect']) and
+            (Path(args[1]).parent / 'observation.json').exists())
         if historical:
             sys.argv = [str(root / 'synthetic-provider/provider.py'), *args]
             runpy.run_path(sys.argv[0], run_name='__main__')

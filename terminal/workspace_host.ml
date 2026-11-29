@@ -163,6 +163,7 @@ type action =
   | Cancel_preparation
   | Preparation_artifact
   | Preparation_open_artifact of Artifact_id.t
+  | Preparation_open_bundle_artifact of string * Artifact_id.t
   | Asic of Asic.Operation.t
   | Edit_plan of string * string
   | Edit_finalization of Run_ref.t

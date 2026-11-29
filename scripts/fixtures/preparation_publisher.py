@@ -35,14 +35,21 @@ def main():
     if mode == 'hold':
         while True:
             time.sleep(.1)
-    config = '{"DESIGN_NAME":"Published ASIC config"}\n'
+    config = json.dumps(dict(DESIGN_NAME='Published ASIC config',
+                             preview_lines=[f'Preview line {i:03d}' for i in range(160)]),
+                        indent=2) + '\n'
+    metadata = '{"description":"Distinct metadata config"}\n'
+    members = {'metadata/config.json': metadata, 'src/config.json': config}
     payload = dict(schema_version=1, project='frontend-fixture',
-                   files=[dict(path='src/config.json', sha256=digest(config))])
+                    files=[dict(path=path, sha256=digest(content))
+                           for path, content in members.items()])
     bundle_id = digest(compact(payload))
-    manifest = dict(identity=bundle_id, **payload)
+    manifest = dict(**payload, identity=bundle_id)
     output = Path(arg('--results-root')) / 'bundles' / bundle_id
-    (output / 'src').mkdir(parents=True, exist_ok=True)
-    (output / 'src/config.json').write_text(config)
+    for name, content in members.items():
+        member = output / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_text(content)
     (output / 'manifest.json').write_text(compact(manifest))
     assignments = []
     for i, value in enumerate(args):

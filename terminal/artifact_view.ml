@@ -247,6 +247,289 @@ let wrap ~width text =
   loop 0 0 0 []
 ;;
 
+(* A framed pane of a full-area artifact inspector. Framing follows the workspace tile
+   rule ([Panel.framed]); without a border the pane title takes the first content row. *)
+module Pane = struct
+  type t =
+    { x : int
+    ; y : int
+    ; width : int
+    ; height : int
+    ; geometry : Panel.geometry
+    }
+
+  let create ~framed ~x ~y ~width ~height ~horizontal_padding =
+    let width = Int.max 0 width
+    and height = Int.max 0 height in
+    { x
+    ; y
+    ; width
+    ; height
+    ; geometry =
+        Panel.geometry ~framed ~width ~height ~horizontal_padding ~vertical_padding:0
+    }
+  ;;
+
+  let title_rows t = if t.geometry.border > 0 then 0 else 1
+  let rows t = Int.max 0 (t.geometry.content_height - title_rows t)
+
+  (* A text pane spends one row on its status line. *)
+  let text_width t = Int.max 1 t.geometry.content_width
+  let text_rows t = Int.max 0 (rows t - 1)
+end
+
+module Path_text = struct
+  (* Wrapped rows for one width, with each row's logical line and byte offset in it so
+     per-line syntax spans can be mapped onto rows. *)
+  type wrapped =
+    { width : int
+    ; rows : string array
+    ; row_line : int array
+    ; row_offset : int array
+    }
+
+  type t =
+    { lines : string array Lazy.t
+    ; mutable wrapped : wrapped option
+    ; mutable scroll : int
+    ; mutable highlight : Syntax_highlight.Document.t option
+    }
+
+  let create content =
+    { lines = lazy (String.split_lines content |> List.map ~f:safe |> Array.of_list)
+    ; wrapped = None
+    ; scroll = 0
+    ; highlight = None
+    }
+  ;;
+
+  type viewport =
+    { rows : string array
+    ; visible : int
+    ; maximum : int
+    ; scroll : int
+    }
+
+  (* Every viewport of one wrapping shares its [rows] array, so the array identifies the
+     text and wrapping that a viewport shows (as [Bundle.match_index] relies on). The
+     association is kept out of [viewport] so callers can still build plain viewports
+     for text that has no origin; ephemerons keep it from retaining discarded texts. *)
+  let origins : (string array, t * wrapped) Stdlib.Ephemeron.K1.Bucket.t =
+    Stdlib.Ephemeron.K1.Bucket.make ()
+  ;;
+
+  let remember t (wrapped : wrapped) =
+    (* Every empty array is the same atom; an empty text has nothing to style. *)
+    if not (Array.is_empty wrapped.rows)
+    then Stdlib.Ephemeron.K1.Bucket.add origins wrapped.rows (t, wrapped)
+  ;;
+
+  let origin (viewport : viewport) = Stdlib.Ephemeron.K1.Bucket.find origins viewport.rows
+
+  let wrap_lines lines ~width =
+    let rows = ref []
+    and row_line = ref []
+    and row_offset = ref [] in
+    Array.iteri lines ~f:(fun index line ->
+      List.fold (wrap ~width line) ~init:0 ~f:(fun offset row ->
+        rows := row :: !rows;
+        row_line := index :: !row_line;
+        row_offset := offset :: !row_offset;
+        offset + String.length row)
+      |> (ignore : int -> unit));
+    let array list = Array.of_list (List.rev list) in
+    { width; rows = array !rows; row_line = array !row_line; row_offset = array !row_offset }
+  ;;
+
+  (* [width] and [height] are the text cells and rows the pane paints; [Pane] computes
+     them so rendering, scrolling and paging share one geometry. *)
+  let viewport t ~width ~height =
+    let width = Int.max 1 width in
+    let wrapped =
+      match t.wrapped with
+      | Some wrapped when wrapped.width = width -> wrapped
+      | _ ->
+        let wrapped = wrap_lines (Lazy.force t.lines) ~width in
+        t.wrapped <- Some wrapped;
+        remember t wrapped;
+        wrapped
+    in
+    let rows = wrapped.rows in
+    let visible = Int.max 0 height in
+    let maximum = Int.max 0 (Array.length rows - Int.max 1 visible) in
+    t.scroll <- Int.clamp_exn t.scroll ~min:0 ~max:maximum;
+    { rows; visible; maximum; scroll = t.scroll }
+  ;;
+
+  let set_scroll (t : t) viewport offset =
+    t.scroll <- Int.clamp_exn offset ~min:0 ~max:viewport.maximum
+  ;;
+
+  let visible_rows viewport =
+    let count =
+      Int.min viewport.visible (Array.length viewport.rows - viewport.scroll)
+    in
+    List.init count ~f:(fun i -> viewport.rows.(viewport.scroll + i))
+  ;;
+
+  (* Syntax spans of display row [index], in row-relative byte offsets. Lexer states are
+     cached per text and language and computed only as far as the rows painted. *)
+  let row_spans viewport ~language index =
+    match origin viewport with
+    | None -> []
+    | Some _ when index < 0 || index >= Array.length viewport.rows -> []
+    | Some (t, wrapped) ->
+      let document =
+        match t.highlight with
+        | Some document
+          when Syntax_highlight.Language.equal
+                 (Syntax_highlight.Document.language document)
+                 language -> document
+        | _ ->
+          let document = Syntax_highlight.Document.create language (Lazy.force t.lines) in
+          t.highlight <- Some document;
+          document
+      in
+      Syntax_highlight.clip
+        (Syntax_highlight.Document.spans document wrapped.row_line.(index))
+        ~offset:wrapped.row_offset.(index)
+        ~length:(String.length viewport.rows.(index))
+  ;;
+
+  (* Heading row, one framed text pane, hint row. *)
+  let layout ~(appearance : Appearance.t) ~width ~height =
+    let width = Int.max 1 width
+    and height = Int.max 1 height in
+    Pane.create
+      ~framed:(Panel.framed appearance ~width ~height)
+      ~x:0
+      ~y:1
+      ~width
+      ~height:(height - 2)
+      ~horizontal_padding:1
+  ;;
+
+  let pane_viewport t (pane : Pane.t) =
+    viewport t ~width:(Pane.text_width pane) ~height:(Pane.text_rows pane)
+  ;;
+end
+
+module Bundle = struct
+  type focus = Files | Preview
+
+  type t =
+    { attempt : string
+    ; identity : string
+    ; project : Project_id.t
+    ; artifacts : Artifact_id.t array
+    ; mutable index : int
+    ; mutable files_top : int
+    ; mutable focus : focus
+    ; mutable loading : bool
+    ; mutable error : string option
+    ; mutable generation : int
+    ; mutable awaiting_g : bool
+    ; mutable search_edit : string option
+    ; mutable search_query : string
+    ; mutable search_notice : string option
+    ; mutable search_match : (string array * int) option
+    }
+
+  let selected t = t.artifacts.(t.index)
+
+  (* Match indices are display rows. A width change can rewrap the artifact,
+     so only retain the match while the cached row array is unchanged. *)
+  let match_index t (viewport : Path_text.viewport) =
+    match t.search_match with
+    | Some (rows, index) when phys_equal rows viewport.rows -> Some index
+    | _ ->
+      t.search_match <- None;
+      None
+  ;;
+
+  type layout =
+    { stacked : bool
+    ; files : Pane.t
+    ; preview : Pane.t
+    }
+
+  let header_rows = 2
+
+  (* Heading and bundle rows, the two panes, then one hint row. Wide terminals place the
+     panes side by side with the one-cell workspace gutter; narrow ones stack them. *)
+  let layout ~(appearance : Appearance.t) ~width ~height =
+    let width = Int.max 1 width
+    and height = Int.max 1 height in
+    let framed = Panel.framed appearance ~width ~height in
+    let body_height = Int.max 0 (height - header_rows - 1) in
+    let pane = Pane.create ~framed ~y:header_rows in
+    if width >= 64
+    then (
+      let files_width = Int.min 44 (Int.max 24 (width / 3)) in
+      { stacked = false
+      ; files =
+          pane ~x:0 ~width:files_width ~height:body_height ~horizontal_padding:0
+      ; preview =
+          pane
+            ~x:(files_width + 1)
+            ~width:(width - files_width - 1)
+            ~height:body_height
+            ~horizontal_padding:1
+      })
+    else (
+      let minimum = if framed then 4 else 2 in
+      let files_height = Int.min body_height (Int.max minimum (body_height / 3)) in
+      { stacked = true
+      ; files = pane ~x:0 ~width ~height:files_height ~horizontal_padding:0
+      ; preview =
+          Pane.create
+            ~framed
+            ~x:0
+            ~y:(header_rows + files_height)
+            ~width
+            ~height:(body_height - files_height)
+            ~horizontal_padding:1
+      })
+  ;;
+
+  let files_capacity layout = Pane.rows layout.files
+
+  (* Byte ranges of case-insensitive [query] occurrences. ASCII folding preserves byte
+     offsets, so the ranges index the displayed row. *)
+  let occurrences ~query text =
+    if String.is_empty query
+    then []
+    else
+      String.substr_index_all
+        (String.lowercase text)
+        ~may_overlap:false
+        ~pattern:(String.lowercase query)
+      |> List.map ~f:(fun pos -> pos, String.length query)
+  ;;
+end
+
+let%test_unit "path artifact caches width and clamps indexed scrolling on resize" =
+  let text = Path_text.create "01abcdef\n02abcdef\n03abcdef\n04abcdef" in
+  let first = Path_text.viewport text ~width:4 ~height:2 in
+  assert (Array.length first.rows = 8);
+  assert (List.equal String.equal (Path_text.visible_rows first) [ "01ab"; "cdef" ]);
+  Path_text.set_scroll text first 100;
+  let bottom = Path_text.viewport text ~width:4 ~height:2 in
+  assert (phys_equal first.rows bottom.rows);
+  assert (bottom.scroll = 6);
+  assert (List.equal String.equal (Path_text.visible_rows bottom) [ "04ab"; "cdef" ]);
+  let taller = Path_text.viewport text ~width:4 ~height:4 in
+  assert (phys_equal bottom.rows taller.rows);
+  assert (taller.scroll = 4);
+  let wider = Path_text.viewport text ~width:8 ~height:2 in
+  assert (wider.scroll = 2);
+  assert (List.equal String.equal (Path_text.visible_rows wider) [ "03abcdef"; "04abcdef" ]);
+  Path_text.set_scroll text wider (wider.scroll - 1);
+  let up = Path_text.viewport text ~width:8 ~height:2 in
+  assert (up.scroll = 1);
+  assert (List.equal String.equal (Path_text.visible_rows up) [ "02abcdef"; "03abcdef" ])
+;;
+
 let page_lines t ~width =
   match t.error, t.reading with
   | None, Some { page = Some p; _ } when not (String.is_empty p.text) ->
@@ -282,11 +565,71 @@ let notice_rows t ~width =
     wrap ~width ("External view: " ^ safe notice))
 ;;
 
-(* The inspector uses one heading and six fixed metadata/control rows. Clamp the persisted
-   state to the last full viewport, not to bytes or a render-only suffix. *)
-let clamp t ~width ~height =
-  let visible = Int.max 1 (height - 7 - List.length (notice_rows t ~width)) in
-  let last = Int.max 0 (List.length (page_lines t ~width) - visible) in
+(* Export controls, in the order the inspector names them. [available] is whether the
+   key currently does something; otherwise [label] says why not. *)
+type control =
+  { key : string
+  ; available : bool
+  ; label : string
+  }
+
+let export_controls t =
+  let text =
+    if not t.viewer_configured
+    then { key = "x"; available = false; label = "disabled (--artifact-viewer)" }
+    else (
+      let reference =
+        match t.reading with
+        | Some r -> Some r.artifact
+        | None -> List.nth t.catalog t.selected
+      in
+      match reference with
+      | None -> { key = "x"; available = false; label = "unavailable (select text)" }
+      | Some reference when Or_error.is_error (Artifact_export.eligible reference) ->
+        { key = "x"; available = false; label = "unavailable (non-text/over 16 MiB)" }
+      | Some _ -> { key = "x"; available = true; label = "export sanitized text" })
+  in
+  let binary =
+    if t.binary_viewer_configured
+    then { key = "b"; available = true; label = "export exact physical binary" }
+    else { key = "b"; available = false; label = "disabled (--artifact-binary-viewer)" }
+  in
+  [ text; binary ]
+;;
+
+(* Full-area inspector geometry: heading, wrapped external notices, an error row, the
+   reader's two identity rows, one framed pane, then the hint row. The catalog pane is a
+   list like the bundle Files pane; the reader pane is padded like the bundle Preview. *)
+let reports_layout ~(appearance : Appearance.t) ~width ~height t =
+  let width = Int.max 1 width
+  and height = Int.max 1 height in
+  let y =
+    1
+    + List.length (notice_rows t ~width)
+    + Bool.to_int (Option.is_some t.error)
+    + if Option.is_some t.reading then 2 else 0
+  in
+  Pane.create
+    ~framed:(Panel.framed appearance ~width ~height)
+    ~x:0
+    ~y
+    ~width
+    ~height:(height - y - 1)
+    ~horizontal_padding:(if Option.is_some t.reading then 1 else 0)
+;;
+
+(* Without [appearance], the plain-row layout: one heading and six fixed metadata/control
+   rows. With it, the framed full-area pane. Clamp the persisted state to the last full
+   viewport, not to bytes or a render-only suffix. *)
+let clamp ?appearance t ~width ~height =
+  let text_width, visible =
+    match appearance with
+    | None -> width, Int.max 1 (height - 7 - List.length (notice_rows t ~width))
+    | Some appearance ->
+      let pane = reports_layout ~appearance ~width ~height t in
+      Pane.text_width pane, Int.max 1 (Pane.text_rows pane)
+  in
+  let last = Int.max 0 (List.length (page_lines t ~width:text_width) - visible) in
   { t with scroll = Int.max 0 (Int.min t.scroll last) }
 ;;
 
@@ -298,7 +641,8 @@ type input =
   | Down
   | Back
 
-let input ?(width = 80) ?(height = 24) t event =
+let input ?appearance ?(width = 80) ?(height = 24) t event =
+  let clamp = clamp ?appearance in
   let t = clamp t ~width ~height in
   match event with
   | Back ->
@@ -363,30 +707,16 @@ let rows ?(width = 80) t ~height =
   let t = clamp t ~width ~height in
   let heading = "REPORTS / ARTIFACTS — run " ^ t.run.id in
   let external_control =
-    (if not t.viewer_configured
-     then "x: disabled (--artifact-viewer)"
-     else (
-       let reference =
-         match t.reading with
-         | Some r -> Some r.artifact
-         | None -> List.nth t.catalog t.selected
-       in
-       match reference with
-       | None -> "x: unavailable (select text)"
-       | Some reference when Or_error.is_error (Artifact_export.eligible reference) ->
-         "x: unavailable (non-text/over 16 MiB)"
-       | Some _ -> "x: export sanitized text"))
-    ^
-    if t.binary_viewer_configured
-    then " · b: export exact physical binary"
-    else " · b: disabled (--artifact-binary-viewer)"
+    List.map (export_controls t) ~f:(fun c -> c.key ^ ": " ^ c.label)
+    |> String.concat ~sep:" · "
   in
   let notices = notice_rows t ~width in
   let body =
     match t.reading with
     | None ->
-      [ external_control
-        ^ " · Enter: read · Up/Down: select · Esc or Space c x: close (≤32)"
+      [ "Enter: read · ↑/↓: select · Esc: close · "
+        ^ external_control
+        ^ " · Space c x: close (≤32)"
       ]
       @ (if List.is_empty t.catalog
          then [ "No catalog entries received for this exact run" ]
@@ -411,8 +741,9 @@ let rows ?(width = 80) t ~height =
           r.offset
           (Option.value_map r.page ~default:"waiting for bounded page" ~f:(fun p ->
              sprintf "next %d · EOF %b" p.next_offset p.eof))
-      ; external_control
-        ^ " · Enter: reread · n/p: page · Up/Down: scroll · Esc: back · Space c x: close"
+      ; "↑/↓: scroll · n/p: page · Esc: back · Enter: reread · "
+        ^ external_control
+        ^ " · Space c x: close"
       ]
       @
         (match t.error, r.page with

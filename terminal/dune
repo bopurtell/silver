@@ -30,6 +30,9 @@
    workloads_view
    workloads_view_test
   terminal_result_view
+  syntax_highlight
+  syntax_highlight_test
+  syntax_highlight_view_test
   artifact_view
   artifact_export
   artifact_binary_export

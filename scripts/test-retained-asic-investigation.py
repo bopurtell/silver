@@ -85,7 +85,7 @@ class Terminal(life.Terminal):
             text = self.drain(.1)
             flags = termios.tcgetattr(self.master)[3]
             if not flags & (termios.ICANON | termios.ECHO) and any(
-                    text.splitlines()[0].startswith(s) for s in ('INSPECT ', 'REPORTS / ARTIFACTS')):
+                    text.splitlines()[0].startswith(s) for s in ('INSPECT ', 'reports/artifacts · run')):
                 self.save('ready-explorer-' + str(time.time_ns()), text)
                 return
         return super().wait_ready(label)
@@ -644,7 +644,7 @@ def binary(args, session, terminal, run, operation, check, calls):
           and int(field(chosen, 'size')) == source.stat().st_size == 4751922,
           'Accepted List_artifacts exposes exact real GDS reference, 4751922 bytes and known SHA256')
     terminal.palette('Browse reports/artifacts asic/' + field(run, 'id'))
-    terminal.capture('binary-catalog', ['REPORTS / ARTIFACTS', 'b: export exact physical binary'])
+    terminal.capture('binary-catalog', ['reports/artifacts · run', 'b export binary'])
     for _ in range(index):
         terminal.key(b'\x1b[B')
     terminal.key(b'\r')

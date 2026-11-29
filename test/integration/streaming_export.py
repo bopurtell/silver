@@ -251,7 +251,7 @@ def run(args, evidence):
             t.capture('asic-startup')
             t.palette('Switch to Overview')
             t.palette('Browse reports/artifacts asic/' + field(run_ref, 'id'))
-            t.capture('asic-catalog', ['REPORTS / ARTIFACTS', 'b: export exact physical binary'])
+            t.capture('asic-catalog', ['reports/artifacts · run', 'b export binary'])
             for _ in range(index):
                 t.key(b'\x1b[B')
             t.key(b'\r')

@@ -151,7 +151,7 @@ override/isolate controls are removed, preserving tabs/newlines. Offsets and
 `next_offset` count **original raw bytes**, not sanitized text characters or
 display rows; even a page containing only removed controls must advance.
 
-In **REPORTS / ARTIFACTS**, Up/Down selects a catalog entry; Enter reads it.
+In the **reports/artifacts** inspector, Up/Down selects a catalog entry; Enter reads it.
 In the reader, `n` follows `next_offset`, `p` uses the prior offset history,
 Up/Down scrolls, and Esc returns to the catalog; another Esc closes it. If a
 completed read's page has already been evicted from the shared snapshot, the UI

@@ -67,10 +67,17 @@ type log_state =
   }
 
 type artifact_view =
-  { artifact : Artifact_id.t
-  ; content : string
-  ; truncated : bool
+  { mutable artifact : Artifact_id.t
+  ; mutable content : string
+  ; mutable truncated : bool
+  ; mutable viewport : Artifact_view.Path_text.t
+  ; bundle : Artifact_view.Bundle.t option
   }
+
+let create_artifact_view ~artifact ~content ~truncated =
+  { artifact; content; truncated; viewport = Artifact_view.Path_text.create content
+  ; bundle = None }
+;;
 
 type hierarchy_view =
   { hierarchy : Hierarchy.t
@@ -730,6 +737,8 @@ let reconcile_launch_context session project =
     Option.iter (Planned_run.suspend session.host.planned_run) ~f:(fun (key, data) ->
       Hashtbl.set session.staged_contexts ~key ~data);
     session.context_epoch <- session.context_epoch + 1;
+    if Option.exists session.artifact_view ~f:(fun view -> Option.is_some view.bundle)
+    then session.artifact_view <- None;
     session.selecting_chip <- false;
     session.asic <- None;
     session.catalog_open_checked <- false;
@@ -794,8 +803,11 @@ let reconcile_selection session =
     <- Option.map selected_artifact ~f:(fun artifact -> artifact.id);
     Option.iter session.artifact_view ~f:(fun view ->
       if not
-           (Option.value_map session.selected_artifact ~default:false ~f:(fun id ->
-              Artifact_id.equal id view.artifact))
+           (match view.bundle with
+            | Some bundle -> Project_id.equal bundle.project project.id
+            | None ->
+              Option.value_map session.selected_artifact ~default:false ~f:(fun id ->
+                Artifact_id.equal id view.artifact))
       then session.artifact_view <- None);
     Option.iter session.hierarchy_view ~f:(fun view ->
       if not
@@ -1502,7 +1514,11 @@ let reconcile_synthesis session =
                 ~f:(Artifact_view.reconcile view)
             in
             Option.value_map session.last_dimensions ~default:view ~f:(fun dimensions ->
-              Artifact_view.clamp view ~width:dimensions.width ~height:dimensions.height)))
+              Artifact_view.clamp
+                view
+                ~appearance:(Host.effective_appearance session.host)
+                ~width:dimensions.width
+                ~height:dimensions.height)))
       in
       let inspection =
         Option.bind local.inspection ~f:(fun view ->
@@ -3823,6 +3839,8 @@ and reconnect session =
            (Option.map opened ~f:(fun opened -> opened.project.id)))
     in
     session.client <- client;
+    if Option.exists session.artifact_view ~f:(fun view -> Option.is_some view.bundle)
+    then session.artifact_view <- None;
     Hashtbl.clear session.staged_contexts;
     session.context_epoch <- session.context_epoch + 1;
     session.selecting_chip <- false;
@@ -4050,6 +4068,80 @@ let generate_rtl session =
     return ()
 ;;
 
+let read_path_artifact session ~requested_instance ~requested_client artifact_id =
+  let limit = 1024 * 1024 in
+  let rec read offset parts bytes =
+    if bytes >= limit
+    then return (Ok (String.concat (List.rev parts), true))
+    else (
+      let max_bytes = Int.min V1.max_artifact_bytes (limit - bytes) in
+      let%bind page =
+        request session.diagnostics_file (fun () ->
+          Http.Client.read_artifact
+            requested_client
+            { instance_id = requested_instance; artifact = artifact_id; offset; max_bytes })
+      in
+      match page with
+      | Error message -> return (Error message)
+      | Ok page when page.eof ->
+        return (Ok (String.concat (List.rev (page.data :: parts)), false))
+      | Ok page ->
+        read page.next_offset (page.data :: parts) (bytes + String.length page.data))
+  in
+  read 0 [] 0
+;;
+
+let load_bundle_artifact session view (bundle : Artifact_view.Bundle.t) =
+  let artifact_id = Artifact_view.Bundle.selected bundle in
+  bundle.generation <- bundle.generation + 1;
+  let generation = bundle.generation in
+  let requested_instance = session.hello.instance_id in
+  let requested_client = session.client in
+  let epoch = session.context_epoch in
+  view.artifact <- artifact_id;
+  view.content <- "";
+  view.truncated <- false;
+  view.viewport <- Artifact_view.Path_text.create "";
+  bundle.loading <- true;
+  bundle.error <- None;
+  let%map result =
+    read_path_artifact session ~requested_instance ~requested_client artifact_id
+  in
+  if Option.exists session.artifact_view ~f:(phys_equal view)
+     && bundle.generation = generation
+     && session.context_epoch = epoch
+     && phys_equal requested_client session.client
+     && V1.Daemon_instance_id.equal requested_instance session.hello.instance_id
+  then (
+    bundle.loading <- false;
+    match result with
+    | Error message -> bundle.error <- Some message
+    | Ok (content, truncated) ->
+      view.content <- content;
+      view.truncated <- truncated;
+      view.viewport <- Artifact_view.Path_text.create content)
+;;
+
+let open_preparation_bundle session (attempt : Preparation.Attempt.t) id =
+  match current_project session, attempt.bundle with
+  | Some project, Some published ->
+    let artifacts = Array.of_list published.artifacts in
+    (match Array.findi artifacts ~f:(fun _ candidate -> Artifact_id.equal candidate id) with
+     | None -> return ()
+     | Some (index, _) ->
+       let bundle : Artifact_view.Bundle.t =
+         { attempt = attempt.id; identity = published.bundle_identity; project = project.id
+         ; artifacts; index; files_top = 0; focus = Files; loading = true; error = None
+         ; generation = 0; awaiting_g = false
+         ; search_edit = None; search_query = ""; search_notice = None; search_match = None }
+       in
+       let view = { (create_artifact_view ~artifact:id ~content:"" ~truncated:false)
+                    with bundle = Some bundle } in
+       session.artifact_view <- Some view;
+       load_bundle_artifact session view bundle)
+  | _ -> return ()
+;;
+
 let inspect_artifact session =
   match session.selected_artifact with
   | None ->
@@ -4062,41 +4154,26 @@ let inspect_artifact session =
        session.status <- "closed artifact view";
        return ()
      | _ ->
-       let limit = 1024 * 1024 in
        let requested_instance = session.hello.instance_id in
        let requested_client = session.client in
-       let rec read offset parts bytes =
-         if bytes >= limit
-         then return (Ok (String.concat (List.rev parts), true))
-         else (
-           let max_bytes = Int.min V1.max_artifact_bytes (limit - bytes) in
-           let%bind page =
-             request session.diagnostics_file (fun () ->
-               Http.Client.read_artifact
-                 requested_client
-                 { instance_id = requested_instance
-                 ; artifact = artifact_id
-                 ; offset
-                 ; max_bytes
-                 })
-           in
-           match page with
-           | Error message -> return (Error message)
-           | Ok page when page.eof ->
-             return (Ok (String.concat (List.rev (page.data :: parts)), false))
-           | Ok page ->
-             read page.next_offset (page.data :: parts) (bytes + String.length page.data))
-       in
+       let previous_view = session.artifact_view in
+       let epoch = session.context_epoch in
        session.status <- "fetching artifact " ^ Artifact_id.to_string artifact_id ^ "...";
-       let%map result = read 0 [] 0 in
+       let%map result =
+         read_path_artifact session ~requested_instance ~requested_client artifact_id
+       in
        if V1.Daemon_instance_id.equal requested_instance session.hello.instance_id
+          && phys_equal requested_client session.client
+          && epoch = session.context_epoch
+          && Option.equal phys_equal previous_view session.artifact_view
           && Option.value_map session.selected_artifact ~default:false ~f:(fun id ->
             Artifact_id.equal id artifact_id)
        then (
          match result with
          | Error message -> session.status <- "artifact retrieval failed: " ^ message
          | Ok (content, truncated) ->
-           session.artifact_view <- Some { artifact = artifact_id; content; truncated };
+           session.artifact_view
+           <- Some (create_artifact_view ~artifact:artifact_id ~content ~truncated);
            session.status
            <- (if truncated then "artifact view truncated at 1 MiB" else "artifact loaded")))
 ;;
@@ -5460,6 +5537,21 @@ let retire_stale_browser session =
   | _ -> false
 ;;
 
+let artifact_viewport session view =
+  let dimensions =
+    Option.value session.last_dimensions
+      ~default:{ Bonsai_term.Dimensions.width = 80; height = 24 }
+  in
+  let appearance = Host.effective_appearance session.host in
+  let { Bonsai_term.Dimensions.width; height } = dimensions in
+  let pane =
+    match view.bundle with
+    | None -> Artifact_view.Path_text.layout ~appearance ~width ~height
+    | Some _ -> (Artifact_view.Bundle.layout ~appearance ~width ~height).preview
+  in
+  Artifact_view.Path_text.pane_viewport view.viewport pane
+;;
+
 let render
   ?(now = Time_ns.now ())
   ?indicator_frames
@@ -5514,6 +5606,37 @@ let render
   let background =
   match session.waveform_visible, session.waveform with
   | _ when session.show_connection_details -> render_legacy ()
+  | _ when Option.is_some session.artifact_view && Option.is_some session.host.registry ->
+    let view = Option.value_exn session.artifact_view in
+    session.last_dimensions <- Some dimensions;
+    let viewport = artifact_viewport session view in
+    (match view.bundle with
+     | Some bundle ->
+       let artifacts = project_artifacts session in
+       let describe id =
+         List.find artifacts ~f:(fun artifact -> Artifact_id.equal artifact.id id)
+         |> Option.value_map ~default:(Artifact_id.to_string id, "Artifact")
+           ~f:(fun artifact ->
+             artifact.metadata.display_name, Artifact.Kind.to_string artifact.kind)
+       in
+       Host_view.render_bundle_artifact session.host bundle ~describe
+         ~width:dimensions.width ~height:dimensions.height ~truncated:view.truncated viewport
+     | None ->
+    let label =
+      List.find (project_artifacts session) ~f:(fun artifact ->
+        Artifact_id.equal artifact.id view.artifact)
+      |> Option.value_map ~default:(Artifact_id.to_string view.artifact)
+        ~f:(fun artifact -> artifact.metadata.display_name)
+    in
+    let preparation =
+      Terminal_presentation.Preparation_view.attempts session.host.preparation
+      |> List.exists ~f:(fun a ->
+        Option.exists a.bundle ~f:(fun b ->
+          List.mem b.artifacts view.artifact ~equal:Artifact_id.equal))
+    in
+    Host_view.render_path_artifact session.host
+      ~width:dimensions.width ~height:dimensions.height ~label ~preparation
+      ~truncated:view.truncated viewport)
   | true, Some view ->
     session.last_dimensions <- Some dimensions;
     let appearance = Host.effective_appearance session.host in
@@ -5700,7 +5823,7 @@ let session_of_baseline_fixture (fixture : Baseline_fixture.t) =
          Int.max offset (record.offset + 1));
     state.fetch <- fetch);
   Option.iter fixture.artifact_view ~f:(fun { artifact; content; truncated } ->
-    session.artifact_view <- Some { artifact; content; truncated });
+    session.artifact_view <- Some (create_artifact_view ~artifact ~content ~truncated));
   Option.iter fixture.hierarchy ~f:(fun (hierarchy, state) ->
     let nodes, children = index_hierarchy hierarchy in
     session.hierarchy_view
@@ -6084,10 +6207,10 @@ let host_catalog_base session =
        Option.value_map a.bundle ~default:[] ~f:(fun b ->
          List.map b.artifacts ~f:(fun id ->
            Host.command
-             ("preparation.artifact." ^ Artifact_id.to_string id)
+             ("preparation.artifact." ^ a.id ^ "." ^ Artifact_id.to_string id)
              ("Preparation " ^ a.id ^ ": artifact " ^ Artifact_id.to_string id)
              "bundle published inspect read-only"
-             (Preparation_open_artifact id)))))
+             (Preparation_open_bundle_artifact (a.id, id))))))
   @ Option.value_map
       (Launch_preferences.for_target session.asic session.remembered_selection)
       ~default:[]
@@ -8798,21 +8921,31 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
         Option.bind (Host.focused session.host) ~f:(fun tile ->
           (Host.local session.host tile.id).cursor)
       in
-      (match
-         Terminal_presentation.Preparation_view.selected session.host.preparation cursor
-         |> function
-         | Some a ->
-           Option.bind a.Preparation.Attempt.bundle ~f:(fun b -> List.hd b.artifacts)
-         | None ->
-           Option.bind (current_generation session) ~f:(fun j -> List.hd j.artifacts)
-       with
-       | None ->
+      let attempt =
+        let attempts = Terminal_presentation.Preparation_view.attempts session.host.preparation in
+        match cursor with
+        | Some id -> List.find attempts ~f:(fun a -> String.equal a.id id)
+        | None -> List.hd attempts
+      in
+      (match attempt with
+       | Some a when Option.exists a.bundle ~f:(fun b -> not (List.is_empty b.artifacts)) ->
+         let bundle = Option.value_exn a.bundle in
+         let id = List.hd_exn bundle.artifacts in
+         async (fun () -> open_preparation_bundle session a id)
+       | None when Option.is_none cursor && Option.exists (current_generation session) ~f:(fun j ->
+           not (List.is_empty j.artifacts)) ->
+         let job = Option.value_exn (current_generation session) in
+         session.selected_artifact <- List.hd job.artifacts;
+         async (fun () -> inspect_artifact session)
+       | _ ->
          session.host
          <- { session.host with notice = "No published bundle artifact for this attempt" };
-         Effect.Ignore
-       | Some id ->
-         session.selected_artifact <- Some id;
-         async (fun () -> inspect_artifact session))
+         Effect.Ignore)
+    | Preparation_open_bundle_artifact (attempt, id) ->
+      (match List.find (Terminal_presentation.Preparation_view.attempts session.host.preparation)
+               ~f:(fun a -> String.equal a.id attempt) with
+       | Some a -> async (fun () -> open_preparation_bundle session a id)
+       | None -> Effect.Ignore)
     | Preparation_open_artifact id ->
       session.selected_artifact <- Some id;
       async (fun () -> inspect_artifact session)
@@ -10071,7 +10204,14 @@ let host_handler_overlays session event ~exit =
           Option.value_map session.last_dimensions ~default:(80, 24) ~f:(fun dimensions ->
             dimensions.width, dimensions.height)
         in
-        let artifacts, operation = Artifact_view.input ~width ~height view action in
+        let artifacts, operation =
+          Artifact_view.input
+            ~appearance:(Host.effective_appearance session.host)
+            ~width
+            ~height
+            view
+            action
+        in
         let local = Host.local session.host tile.id in
         let artifact_generation =
           Option.value_map artifacts ~default:local.artifact_generation ~f:(fun view ->
@@ -10584,6 +10724,18 @@ let handle_pointer ?editor_companion session ~exit ~kind ~mods ~x ~y =
           modal_input session (match direction with `Up -> Previous | `Down -> Next) ~exit
         | _ -> Effect.Ignore)
      | _ -> Effect.Ignore)
+  | Some _
+    when Option.is_some session.artifact_view
+         && Option.is_some session.host.registry
+         && not session.show_connection_details ->
+    let view = Option.value_exn session.artifact_view in
+    let viewport = artifact_viewport session view in
+    (match (kind : Event.mouse_kind), mods with
+     | Scroll direction, [] ->
+       let delta = match direction with `Up -> -3 | `Down -> 3 in
+       Artifact_view.Path_text.set_scroll view.viewport viewport (viewport.scroll + delta)
+     | _ -> ());
+    Effect.Ignore
   | Some dimensions
     when pointer_captured session
          || x < 0
@@ -11061,6 +11213,153 @@ let tui
       clear_waveform_transients session;
       Export_clipboard.retry session.export_clipboard ~notice:(fun notice ->
         session.host <- { session.host with notice });
+      Effect.Ignore)
+    else if Option.is_some session.artifact_view
+            && Option.is_some session.host.registry
+            && not session.show_connection_details
+    then (
+      let view = Option.value_exn session.artifact_view in
+      let viewport = artifact_viewport session view in
+      let set_scroll = Artifact_view.Path_text.set_scroll view.viewport viewport in
+      let scroll delta = set_scroll (viewport.scroll + delta) in
+      match view.bundle with
+      | Some bundle ->
+        let open Artifact_view.Bundle in
+        let dimensions = Option.value_exn session.last_dimensions in
+        let layout =
+          layout
+            ~appearance:(Host.effective_appearance session.host)
+            ~width:dimensions.width
+            ~height:dimensions.height
+        in
+        let capacity =
+          match bundle.focus with Files -> Int.max 1 (files_capacity layout)
+          | Preview -> Int.max 1 viewport.visible
+        in
+        let current = match bundle.focus with Files -> bundle.index | Preview -> viewport.scroll in
+        let move offset =
+          match bundle.focus with
+          | Preview -> bundle.search_match <- None; set_scroll offset; Effect.Ignore
+          | Files ->
+            let index = Int.clamp_exn offset ~min:0 ~max:(Array.length bundle.artifacts - 1) in
+            if index = bundle.index then Effect.Ignore
+            else (
+              bundle.index <- index;
+              bundle.generation <- bundle.generation + 1;
+              bundle.loading <- true;
+              bundle.error <- None;
+              view.artifact <- selected bundle;
+              view.content <- "";
+              view.truncated <- false;
+              view.viewport <- Artifact_view.Path_text.create "";
+              bundle.search_query <- "";
+              bundle.search_notice <- None;
+              bundle.search_match <- None;
+              Effect.of_deferred_thunk (fun () -> load_bundle_artifact session view bundle))
+        in
+        let focus next =
+          bundle.focus <- next;
+          bundle.awaiting_g <- false;
+          Effect.Ignore
+        in
+        let find ~direction ~include_current =
+          let count = Array.length viewport.rows in
+          let query = String.lowercase bundle.search_query in
+          let start =
+            Option.value (match_index bundle viewport) ~default:viewport.scroll
+            |> Int.clamp_exn ~min:0 ~max:(Int.max 0 (count - 1))
+          in
+          let match_index =
+            if count = 0 || String.is_empty query then None
+            else
+              List.range 0 count
+              |> List.find_map ~f:(fun i ->
+                let step = if include_current then i else i + 1 in
+                let index = (start + (direction * step) + count) % count in
+                if String.is_substring (String.lowercase viewport.rows.(index)) ~substring:query
+                then Some index else None)
+          in
+          (match match_index with
+           | Some index ->
+             set_scroll index;
+             bundle.search_match <- Some (viewport.rows, index);
+             bundle.search_notice <- Some ("/" ^ bundle.search_query)
+           | None -> bundle.search_notice <- Some ("No match: " ^ bundle.search_query));
+          Effect.Ignore
+        in
+        (match bundle.search_edit with
+         | Some query ->
+           (match Host.decode_event event with
+            | Some Escape ->
+              bundle.search_edit <- None; Effect.Ignore
+            | Some Enter ->
+              bundle.search_edit <- None;
+              bundle.search_query <- query;
+              bundle.search_match <- None;
+              find ~direction:1 ~include_current:true
+            | Some (Character c) when Char.is_print c ->
+              bundle.search_edit <- Some (query ^ String.of_char c); Effect.Ignore
+            | Some (Text text) ->
+              bundle.search_edit <- Some (query ^ text); Effect.Ignore
+            | Some Clear_filter ->
+              bundle.search_edit <- Some ""; Effect.Ignore
+            | _ ->
+              Option.iter (Terminal_presentation.Text_edit.edit_key event) ~f:(fun key ->
+                bundle.search_edit <- Some (Terminal_presentation.Text_edit.apply key query));
+              Effect.Ignore)
+         | None ->
+           let pending_g = bundle.awaiting_g in
+           bundle.awaiting_g <- false;
+           bundle.search_notice <- None;
+           match event with
+           | Key_press { key = Escape; mods = [] } ->
+             session.artifact_view <- None; Effect.Ignore
+           | Key_press { key = Tab; mods = ([] | [ Shift ]) } ->
+             focus (match bundle.focus with Files -> Preview | Preview -> Files)
+           | _ when Poly.equal (Host.decode_event event) (Some Host.Enter) -> focus Preview
+           | Key_press { key = Arrow `Left; mods = [] } -> focus Files
+           | Key_press { key = Arrow `Right; mods = [] } -> focus Preview
+           | Key_press { key; mods = [] } when key_is 'h' key -> focus Files
+           | Key_press { key; mods = [] } when key_is 'l' key -> focus Preview
+           | Key_press { key = Arrow `Up; mods = [] } -> move (current - 1)
+           | Key_press { key = Arrow `Down; mods = [] } -> move (current + 1)
+           | Key_press { key = Page `Up; mods = [] } -> move (current - capacity)
+           | Key_press { key = Page `Down; mods = [] } -> move (current + capacity)
+           | Key_press { key = Home; mods = [] } -> move 0
+           | Key_press { key = End; mods = [] } -> move Int.max_value
+           | Key_press { key; mods = [] } when key_is 'j' key -> move (current + 1)
+           | Key_press { key; mods = [] } when key_is 'k' key -> move (current - 1)
+           | Key_press { key; mods = [ Ctrl ] } when key_is 'd' key || key_is 'D' key ->
+             move (current + Int.max 1 (capacity / 2))
+           | Key_press { key; mods = [ Ctrl ] } when key_is 'u' key || key_is 'U' key ->
+             move (current - Int.max 1 (capacity / 2))
+           | Key_press { key; mods = [] } when key_is 'g' key ->
+             if pending_g then move 0 else (bundle.awaiting_g <- true; Effect.Ignore)
+           | Key_press { key; mods = [] } when key_is 'G' key -> move Int.max_value
+           | Key_press { key; mods = [ Shift ] } when key_is 'g' key || key_is 'G' key ->
+             move Int.max_value
+           | Key_press { key; mods = [] } when key_is '/' key && Poly.equal bundle.focus Preview ->
+             bundle.search_edit <- Some ""; Effect.Ignore
+           | Key_press { key; mods = [] } when key_is 'n' key && Poly.equal bundle.focus Preview ->
+             find ~direction:1 ~include_current:false
+           | Key_press { key; mods = [] } when key_is 'N' key && Poly.equal bundle.focus Preview ->
+             find ~direction:(-1) ~include_current:false
+           | Key_press { key; mods = [ Shift ] }
+             when (key_is 'n' key || key_is 'N' key) && Poly.equal bundle.focus Preview ->
+             find ~direction:(-1) ~include_current:false
+           | _ -> Effect.Ignore)
+      | None ->
+      (match event with
+       | Key_press { key = Escape; mods = [] } -> session.artifact_view <- None
+       | Key_press { key = Arrow `Up; mods = [] } -> scroll (-1)
+       | Key_press { key = Arrow `Down; mods = [] } -> scroll 1
+       | Key_press { key = Page `Up; mods = [] } -> scroll (-viewport.visible)
+       | Key_press { key = Page `Down; mods = [] } -> scroll viewport.visible
+       | Key_press { key = Home; mods = [] } -> set_scroll 0
+       | Key_press { key = End; mods = [] } -> set_scroll viewport.maximum
+       | Key_press { key; mods = [] } when key_is 'j' key -> scroll 1
+       | Key_press { key; mods = [] } when key_is 'k' key -> scroll (-1)
+       | _ -> ());
       Effect.Ignore)
     else if Option.is_some session.artifact_view
             && Option.exists (Host.decode_event event) ~f:(function

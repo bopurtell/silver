@@ -674,7 +674,7 @@ def inspect_synthesis(session, terminal, evidence, reference, report, collect=Fa
         for a in field(s, 'artifacts')))
     artifacts = [a for a in field(snapshot, 'artifacts') if field(a, 'run') == reference]
     save(evidence / 'report-catalog.json', artifacts)
-    terminal.capture('report-catalog', ['REPORTS / ARTIFACTS'])
+    terminal.capture('report-catalog', ['reports/artifacts · run'])
     terminal.key(b'\r')
     first = artifacts[0]
     wait(session, terminal, 'asic', lambda s: any(field(p, 'artifact_id') == field(first, 'id') and

@@ -48,6 +48,16 @@ and scroll bounds share icon-aware widths so the final metadata rows remain reac
 | `a` | Inspect the selected attempt's bundle artifact |
 | Esc | Leave inspection/artifact view |
 
+The bundle explorer opens on the manifest. In **Files**, use `j` / `k` to select
+another file from the same preparation attempt; **Preview** follows the selection.
+For example, select the generated `.v` file under `src/` to read the emitted RTL.
+Press `Enter` or `Tab` to focus Preview. Use `j` / `k` to scroll by line,
+`Ctrl-d` / `Ctrl-u` to move half a page, and `gg` / `G` to jump to the start
+or end. To find text in Preview, type `/`, enter a search term, and press
+`Enter`; `n` / `N` move to the next or previous match. `Tab` returns to Files.
+`Esc` cancels an open search prompt or, outside the prompt, leaves the explorer
+and restores the preparation attempt you were inspecting.
+
 Palette artifact entries expose individual imported files. **Build project** and
 **Run project tests** remain separate commands. Merely viewing a row, log or artifact
 does not submit work.

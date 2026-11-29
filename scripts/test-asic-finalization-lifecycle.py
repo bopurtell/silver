@@ -290,7 +290,7 @@ def export_text(session, terminal, chosen, check, calls):
         if time.monotonic() >= deadline or 'External text export failed:' in screen:
             terminal.save('artifact-export-failure', screen)
             raise AssertionError('Explicit x did not invoke fixture viewer within export budget:\n' + screen)
-    terminal.capture('artifact-export-invoked', ['REPORTS / ARTIFACTS', 'Offset 0'])
+    terminal.capture('artifact-export-invoked', ['reports/artifacts · run', 'Offset 0'])
     result = load(result_path)
     exported = Path(result['local_path'])
     check(result['argv'] == [str(evidence / 'fixture-artifact-viewer'), str(exported)],
@@ -405,12 +405,12 @@ def artifacts(session, terminal, run, attempt, check, calls):
     next_offset = int(field(first, 'next_offset'))
     second = page(chosen, next_offset)
     terminal.palette('Browse reports/artifacts asic/' + field(run, 'id'))
-    terminal.capture('artifacts-catalog', ['REPORTS / ARTIFACTS', 'Enter: read', 'Esc: close'])
+    terminal.capture('artifacts-catalog', ['reports/artifacts · run', 'Enter read', 'Esc close'])
     for _ in range(index):
         terminal.key(b'\x1b[B')
     terminal.key(b'\r')
     terminal.capture('artifacts-enter', ['Daemon-host path:', 'SHA256: ' + field(chosen, 'sha256'),
-        'Offset 0', 'next %d' % next_offset, 'x: export sanitized text', 'n/p: page', 'Esc: back'])
+        'Offset 0', 'next %d' % next_offset, 'x export text', 'n next page', 'Esc back'])
     terminal.key(b'n')
     terminal.capture('artifacts-next', ['Offset %d' % next_offset,
         'next %s' % field(second, 'next_offset'), 'EOF ' + field(second, 'eof')])
@@ -418,7 +418,7 @@ def artifacts(session, terminal, run, attempt, check, calls):
     terminal.capture('artifacts-previous', ['Offset 0', 'next %d' % next_offset])
     exported = export_text(session, terminal, chosen, check, calls)
     terminal.key(b'\x1b')
-    terminal.capture('artifacts-back-catalog', ['Enter: read', 'Esc: close'], ['Daemon-host path:'])
+    terminal.capture('artifacts-back-catalog', ['Enter read', 'Esc close'], ['Daemon-host path:'])
     binary = next(((i, a) for i, a in enumerate(catalog) if field(a, 'kind') == 'binary'), None)
     if binary is not None:
         binary_index, binary_reference = binary
@@ -426,16 +426,16 @@ def artifacts(session, terminal, run, attempt, check, calls):
             terminal.key(b'\x1b[B' if binary_index > index else b'\x1b[A')
         terminal.key(b'\r')
         terminal.capture('artifacts-binary-export-unavailable', ['Daemon-host path:',
-            'SHA256: ' + field(binary_reference, 'sha256'), 'x: unavailable (non-text/over 16 MiB)'])
+            'SHA256: ' + field(binary_reference, 'sha256'), 'x unavailable (non-text/over 16 MiB)'])
         terminal.key(b'x')
         terminal.capture('artifacts-binary-x-rejected', ['External text view unavailable for binary/non-text artifacts'])
         check(len((session.evidence / 'viewer-invocations.jsonl').read_text().splitlines()) == 1,
               'Binary x is unavailable and cannot invoke the external viewer')
         terminal.key(b'\x1b')
-        terminal.capture('artifacts-binary-back', ['Enter: read', 'Esc: close'])
+        terminal.capture('artifacts-binary-back', ['Enter read', 'Esc close'])
         exported['binary_export_unavailable'] = True
     terminal.key(b'\x1b')
-    terminal.capture('artifacts-close', absent=['REPORTS / ARTIFACTS'])
+    terminal.capture('artifacts-close', absent=['reports/artifacts · run'])
     check(calls() == warm, 'All catalog/page/PTY reads are provider-free: no EDA or warm-page launches')
     check(len((session.evidence / 'viewer-invocations.jsonl').read_text().splitlines()) == 1,
           'Paging/back/close do not relaunch external viewer')
