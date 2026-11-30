@@ -1,7 +1,8 @@
 # Silver for Emacs
 
-Keep your source in Emacs and inspect the project's Silver runs, stage evidence,
-and test catalog in a side window. This package uses the local Silver daemon;
+Keep your source in Emacs with Silver's Overview, Stage Checklist, and Flow
+Runner in a band below it. The separate run explorer remains available for
+inspecting retained evidence. This package uses the local Silver daemon;
 it doesn't require Cobalt, a Spacemacs layer, or a Git repository.
 You'll need Emacs 28.2 or newer and `curl` 7.76 or newer on Emacs's executable path.
 
@@ -39,11 +40,41 @@ You'll need Emacs 28.2 or newer and `curl` 7.76 or newer on Emacs's executable p
 
 With Emacs 28.2 or newer, run `make -C emacs install` from the Silver checkout,
 then start Emacs and use `M-x silver-connect`. To distribute the package, run
-`make -C emacs package`; the resulting `_build/emacs/silver-0.1.0.tar` can be
+`make -C emacs package`; the resulting `_build/emacs/silver-0.2.0.tar` can be
 installed with `M-x package-install-file`. Spacemacs users can use the same
 package and commands.
 
-## Browse a connected project
+## Dashboard
+
+After connecting, or with `M-x silver-dashboard` in an already connected
+editor, the three tiles share the verified project:
+
+| Tile | What to select |
+| --- | --- |
+| **Overview** | A test suite or one of its variants. |
+| **Stage Checklist** | A stage in the active flow. Reported progress and available launch destinations are distinct: an available endpoint does not imply a completed stage. |
+| **Flow Runner** | The flow to use for the checklist and for a flow launch. Changing flow selection alone starts no run. |
+
+Click a tile or use `M-x silver-dashboard-focus` to enter the band. Wide
+frames show all three buffers; a narrow frame shows one tile at a time.
+
+| Key in a tile | Action |
+| --- | --- |
+| `Tab` or `1` / `2` / `3` | Cycle or focus Overview / Stage Checklist / Flow Runner. |
+| `j` / `k`, arrows | Move the selection. Moving in Flow Runner updates the checklist. |
+| `r` | Refresh this tile. Visible stage evidence also refreshes periodically (`silver-dashboard-stage-refresh-interval`). |
+| `R` | Confirm a suite/variant launch, launch through an advertised stage, or review and confirm a flow plan. Silver runs saved project inputs. |
+| `RET` | Select a flow, visit the declaration when available, or inspect row details. |
+| `Esc` / `e` | Return to source / open the retained-run explorer. |
+| `q` / `Q` / `T` | Hide this tile / hide the band / toggle an individual tile. |
+
+Status text and icons accompany the theme colors. A check on a **Completed**
+stage is evidence from the displayed run; **Launchable** in Flow Runner means
+an action is available. The flow preview shows the endpoint that will run;
+to target a different endpoint, select it in Stage Checklist. If an
+acknowledgement is unconfirmed, check Silver history before trying again.
+
+## Run explorer
 
 `M-x silver-show` focuses the pane. With focus there:
 
@@ -72,5 +103,5 @@ protocol against an installed daemon, run this from the repository root:
 make -C emacs test-live
 ```
 
-The smoke test creates a temporary non-Git project, seeds a simulation
-attempt, and checks that browsing its results doesn't change the daemon's jobs.
+The smoke tests use temporary simulation and ASIC projects to check browsing,
+source jumps, and explicit launches without touching your design or run state.

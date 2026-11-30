@@ -1,10 +1,10 @@
-;;; silver.el --- Read-only Silver workbench views -*- lexical-binding: t; -*-
+;;; silver.el --- Silver hardware workbench for Emacs -*- lexical-binding: t; -*-
 
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "28.2"))
 
 ;;; Commentary:
-;; M-x silver-connect opens a project in the Silver side window.
+;; M-x silver-connect opens a project dashboard below the editor.
 
 ;;; Code:
 
@@ -13,9 +13,12 @@
 (require 'tabulated-list)
 (require 'silver-client)
 (require 'silver-data)
+(require 'silver-asic)
+(require 'silver-overview)
+(require 'silver-dashboard)
 
 (defgroup silver nil
-  "Read-only Silver workbench."
+  "Silver hardware workbench."
   :group 'tools)
 
 (defcustom silver-endpoint "http://127.0.0.1:8080"
@@ -34,6 +37,22 @@
 (defvar-local silver--generation 0)
 (defvar-local silver--state "Disconnected")
 (defvar-local silver--connecting nil)
+
+(defun silver-dashboard-data (binding tile selection success failure)
+  "Fetch rows for TILE in BINDING and the current flow SELECTION."
+  (pcase tile
+    ('overview (silver-overview-dashboard-data binding success failure))
+    ((or 'stages 'flows)
+     (silver-asic-dashboard-data binding tile selection success failure))
+    (_ (funcall failure "Unknown Silver tile"))))
+
+(defun silver-dashboard-launch (binding tile row selection success failure)
+  "Request an explicit launch from ROW of TILE."
+  (pcase tile
+    ('overview (silver-overview-dashboard-launch binding row success failure))
+    ((or 'stages 'flows)
+     (silver-asic-dashboard-launch binding tile row selection success failure))
+    (_ (funcall failure "Unknown Silver tile"))))
 
 (defun silver--display (buffer)
   (display-buffer-in-side-window
@@ -243,6 +262,7 @@
     (define-key map (kbd "d") #'silver-details)
     (define-key map (kbd "o") #'silver-visit-source)
     (define-key map (kbd "q") #'silver-hide)
+    (define-key map (kbd "D") #'silver-dashboard)
     map))
 
 (define-derived-mode silver-mode tabulated-list-mode "Silver"
@@ -298,7 +318,9 @@ If ENDPOINT is nil, discover the running Silver daemon."
          (with-current-buffer buffer
             (setq silver--connecting nil
                   silver--binding binding)
-            (silver-runs))))
+             (silver-runs)
+             (silver-hide)
+             (silver-dashboard-open binding))))
      (lambda (error)
        (when (and (= generation silver--connect-generation)
                   (buffer-live-p buffer)

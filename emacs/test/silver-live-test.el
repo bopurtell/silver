@@ -113,11 +113,11 @@
             (let* ((buffer (get-buffer "*Silver*"))
                    (id (concat "simulation:" attempt)))
               (should (buffer-live-p buffer))
-              (should (window-live-p (get-buffer-window buffer)))
               (let ((entry (silver-live-test--wait-for-row buffer id)))
                 (should (equal (aref (cadr entry) 0) "fixture"))
                 (should (equal (aref (cadr entry) 1) "Finished")))
               (silver-show)
+              (should (window-live-p (get-buffer-window buffer)))
               (should (eq (window-buffer (selected-window)) buffer))
               (should (eq major-mode 'silver-mode))
               (should buffer-read-only)
@@ -157,5 +157,135 @@
             (kill-buffer buffer)))
         (when-let ((buffer (get-file-buffer source)))
           (kill-buffer buffer))))))
+
+(defun silver-live-test--bottom-windows ()
+  (cl-remove-if-not (lambda (window)
+                      (eq (window-parameter window 'window-side) 'bottom))
+                    (window-list nil 'no-minibuffer)))
+
+(defun silver-live-test--wait-until (predicate)
+  (let ((deadline (+ (float-time) 15)))
+    (while (and (not (funcall predicate)) (< (float-time) deadline))
+      (accept-process-output nil 0.05))
+    (should (funcall predicate))))
+
+(ert-deftest silver-live-dashboard-browse ()
+  (let ((endpoint (getenv "SILVER_SMOKE_ENDPOINT"))
+        (root (getenv "SILVER_SMOKE_ROOT"))
+        (attempt (getenv "SILVER_SMOKE_ATTEMPT")))
+    (skip-unless (and endpoint root attempt))
+    (save-window-excursion
+      (delete-other-windows)
+      (set-frame-size (selected-frame) 180 48)
+      ;; Batch Emacs resizes the root window but keeps frame-width at 80.
+      ;; Set the threshold to that reported width for this wide-window test.
+      (let ((source-window (selected-window))
+            (silver-dashboard-min-width (min silver-dashboard-min-width (frame-width))))
+        (silver-connect endpoint root)
+        ;; Successful connection opens the dashboard automatically.
+        (silver-live-test--wait-until
+         (lambda () (= (length (silver-live-test--bottom-windows)) 3)))
+        ;; The public command must also reopen an already bound dashboard.
+        (select-window source-window)
+        (silver-dashboard-hide)
+        (should-not (silver-live-test--bottom-windows))
+        (silver-dashboard-open (buffer-local-value 'silver--binding (get-buffer "*Silver*")))
+        (let ((windows (silver-live-test--bottom-windows)))
+          (should (= (length windows) 3))
+          (should (= (length (delete-dups (mapcar #'window-buffer windows))) 3))
+          (should (equal (sort (mapcar (lambda (window)
+                                        (buffer-name (window-buffer window)))
+                                      windows)
+                               #'string<)
+                         '("*Silver Flow Runner*" "*Silver Overview*" "*Silver Stage Checklist*")))
+          (should (window-live-p source-window))
+          (should (eq (selected-window) source-window))
+          (dolist (window windows)
+            (with-selected-window window
+              (should buffer-read-only)
+              (should (eq (key-binding (kbd "g")) #'silver-dashboard-refresh))
+              (call-interactively (key-binding (kbd "g")))))
+          ;; Browse and refresh must not submit jobs or invoke the provider;
+          ;; the Python fixture verifies both after the browsing batch exits.
+          (let ((overview (get-buffer "*Silver Overview*")))
+            (silver-live-test--wait-for-row overview "(suite fixture)")
+            (silver-live-test--wait-for-row overview "(variant fixture first)")
+            (with-selected-window (get-buffer-window overview)
+              (silver-live-test--select-row "(variant fixture first)")
+              (should (eq (key-binding (kbd "RET")) #'silver-dashboard-activate))
+              (call-interactively (key-binding (kbd "RET")))
+              (should (equal (buffer-file-name) (getenv "SILVER_SMOKE_SOURCE"))))))))))
+
+(ert-deftest silver-live-dashboard-launch ()
+  (let ((endpoint (getenv "SILVER_SMOKE_ENDPOINT"))
+        (root (getenv "SILVER_SMOKE_ROOT")))
+    (skip-unless (and endpoint root))
+    (save-window-excursion
+      (delete-other-windows)
+      (set-frame-size (selected-frame) 180 48)
+      (let ((silver-dashboard-min-width (min silver-dashboard-min-width (frame-width))))
+        (silver-connect endpoint root)
+        (silver-live-test--wait-until
+         (lambda () (= (length (silver-live-test--bottom-windows)) 3)))
+        (let ((overview (get-buffer-window "*Silver Overview*")))
+          (should overview)
+          (with-selected-window overview
+            (silver-live-test--wait-for-row (current-buffer) "(suite fixture)")
+            (silver-live-test--select-row "(suite fixture)")
+            (should (eq (key-binding (kbd "R")) #'silver-dashboard-launch-row))
+            ;; Exercise the public key, agreeing to the explicit launch prompt.
+            (let (confirmed)
+              (cl-letf (((symbol-function 'yes-or-no-p)
+                         (lambda (&rest _) (setq confirmed t))))
+                (call-interactively (key-binding (kbd "R"))))
+              (should confirmed))
+            ;; Keep Emacs alive until the asynchronous acknowledgement and
+            ;; post-launch refresh arrive; a rejected launch never becomes ready.
+            (silver-live-test--wait-until (lambda () silver-dashboard--ready))))))))
+
+(ert-deftest silver-live-dashboard-asic ()
+  (let ((mode (getenv "SILVER_SMOKE_ASIC")))
+    (skip-unless mode)
+    (save-window-excursion
+      (delete-other-windows)
+      (set-frame-size (selected-frame) 180 48)
+      (let ((silver-dashboard-min-width (min silver-dashboard-min-width (frame-width))))
+        (silver-connect (getenv "SILVER_SMOKE_ENDPOINT") (getenv "SILVER_SMOKE_ROOT"))
+        (silver-live-test--wait-until
+         (lambda () (= (length (silver-live-test--bottom-windows)) 3)))
+        (let ((flows (get-buffer "*Silver Flow Runner*"))
+              (stages (get-buffer "*Silver Stage Checklist*")))
+          (let ((entry (silver-live-test--wait-for-row flows "synthetic")))
+            (should (string-match-p "Launchable" (aref (cadr entry) 1)))
+            (should (string-match-p "Profile: success" (aref (cadr entry) 2))))
+          (with-selected-window (get-buffer-window flows)
+            (should buffer-read-only)
+            (silver-live-test--select-row "synthetic")
+            (call-interactively (key-binding (kbd "RET"))))
+          (with-selected-window (get-buffer-window stages)
+            (silver-live-test--wait-until (lambda () silver-dashboard--ready))
+            (let ((entry (silver-live-test--wait-for-row stages "cts")))
+              ;; The reviewed-flow phase reconnects after the first run has
+              ;; completed. Its stage checklist must expose retained evidence.
+              (when (equal mode "flow")
+                (should (string-match-p "completed" (downcase (aref (cadr entry) 1))))))
+            (should buffer-read-only)
+            (silver-live-test--select-row "cts"))
+          (unless (equal mode "browse")
+            (with-selected-window
+                (get-buffer-window (if (equal mode "stage") stages flows))
+              (should (eq (key-binding (kbd "R")) #'silver-dashboard-launch-row))
+              (let (confirmed)
+                (cl-letf (((symbol-function 'yes-or-no-p)
+                           (lambda (&rest _)
+                             (when (equal mode "flow")
+                               (with-current-buffer "*Silver ASIC Preview*"
+                                 (should buffer-read-only)
+                                 (should (string-match-p "Plan identity:" (buffer-string)))))
+                             (setq confirmed t))))
+                  (call-interactively (key-binding (kbd "R")))
+                  (silver-live-test--wait-until
+                   (lambda () (and confirmed silver-dashboard--ready))))
+                (should confirmed)))))))))
 
 ;;; silver-live-test.el ends here

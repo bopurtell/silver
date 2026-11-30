@@ -18,6 +18,35 @@
   (dolist (bad '("" "(" ")" "(a" "a b" "\"unterminated" "\"\\999\"" "#| missing"))
     (should-error (silver-client-parse bad))))
 
+(ert-deftest silver-client-sexp-token-boundaries ()
+  ;; Comments are recognized only at token boundaries, except that the
+  ;; semicolon itself ends an unquoted atom.
+  (should (equal (silver-client-parse
+                  "(é(a)\"🐈\" a#; comment\r\nb #| \"|#\" #|nested|# |# #; (x) c)")
+                 '("é" ("a") "🐈" "a#" "b" "c")))
+  (should (equal (silver-client-parse "#; #; ignored discarded retained") "retained"))
+  (should (equal (silver-client-parse "(a\vb\f c)") '("a\vb" "c")))
+  (dolist (bad '("a#|invalid" "a|#invalid" "(a#|x|#)" "(a #;)" "(a ;comment"
+                 "#| \"unterminated |#" "a #; b c" "#;"))
+    (should-error (silver-client-parse bad))))
+
+(ert-deftest silver-client-sexp-quoted-byte-spans ()
+  (should (equal (silver-client-parse "\"x\\q\\0a\\xQ0\\x\\\n  y\\\r\nz\\\rw\"")
+                 "x\\q\\0a\\xQ0\\xyz\\\rw"))
+  (should (equal (silver-client-parse "\"\\255\\x80\\000é🐈\"")
+                 (decode-coding-string
+                  (concat (unibyte-string 255 128 0)
+                          (encode-coding-string "é🐈" 'utf-8-unix))
+                  'utf-8-unix)))
+  ;; Large quoted atoms mix ordinary spans, escaped delimiters, multibyte
+  ;; text, literal comment-like syntax, and adjacent escape sequences.
+  (let* ((span "long uninterrupted span é🐈;#|()|#")
+         (value (concat (mapconcat #'identity (make-list 1500 span) "\"\\\n")
+                        "\"\\\0"))
+         (wire (silver-client-encode value)))
+    (should (equal (silver-client-parse wire) value))
+    (should-error (silver-client-parse (substring wire 0 -1)))))
+
 (ert-deftest silver-client-endpoint-validation ()
   (should (equal (silver-client--endpoint "http://127.0.0.1:123/") "http://127.0.0.1:123"))
   (should (equal (silver-client--endpoint "http://[::1]:123") "http://[::1]:123"))
@@ -35,7 +64,8 @@
                  (funcall success
                           (cond
                            ((equal path "/api/hello")
-                            '(("instance_id" "daemon") ("protocol_versions" ("1"))))
+                             '(("instance_id" "daemon") ("protocol_versions" ("1"))
+                               ("capabilities" ("asic" "simulation"))))
                            ((equal path "/api/v1/open-project")
                             `("Ok" (("project" (("root" (("path" ,root))) ("id" "project"))))))
                            (t '("Error" (("kind" "Instance_changed") ("message" "restarted")))))))))
@@ -45,6 +75,7 @@
       (should (equal (silver-client-binding-root binding) root))
       (should (equal (silver-client-binding-project-id binding) "project"))
       (should (equal (silver-client-binding-instance-id binding) "daemon"))
+      (should (equal (silver-client-binding-capabilities binding) '("asic" "simulation")))
       (should (equal (car calls) `("/api/v1/open-project"
                                    (("instance_id" "daemon") ("root" ,root)
                                     ("environment" "Inherit_daemon")))))

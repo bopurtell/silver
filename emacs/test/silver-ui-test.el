@@ -51,8 +51,9 @@
          (binding (make-silver-client-binding :root root :project-id "p1"))
          connections loads)
     (unwind-protect
-        (cl-letf (((symbol-function 'silver--display) #'ignore)
-                  ((symbol-function 'silver-client-connect)
+         (cl-letf (((symbol-function 'silver--display) #'ignore)
+                   ((symbol-function 'silver-dashboard-open) #'ignore)
+                   ((symbol-function 'silver-client-connect)
                    (lambda (endpoint directory success failure)
                      (push (list endpoint directory success failure)
                            connections)))
@@ -88,8 +89,9 @@
          (rows '((:id "retained" :label "Retained")))
          connections loads)
     (unwind-protect
-        (cl-letf (((symbol-function 'silver--display) #'ignore)
-                  ((symbol-function 'silver-client-connect)
+         (cl-letf (((symbol-function 'silver--display) #'ignore)
+                   ((symbol-function 'silver-dashboard-open) #'ignore)
+                   ((symbol-function 'silver-client-connect)
                    (lambda (_endpoint _root success failure)
                      (push (list success failure) connections)))
                   ((symbol-function 'silver-data-load)

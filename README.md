@@ -130,7 +130,7 @@ Bluespec design with Rust verification](docs/bluespec_classic.md), run
    [a persistent daemon](docs/project_workflows.md#attach-to-a-persistent-daemon).
 
 If you edit in Emacs or Spacemacs, the [Emacs companion](emacs/README.md)
-can show runs, stages, and tests beside your source buffer.
+shows Overview, Stage Checklist, and Flow Runner below your source buffer.
 
 ## Try the ASIC example
 
