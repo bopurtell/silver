@@ -6968,7 +6968,7 @@ let open_waveform_workspace session artifact =
 
 (* One explorer/Timing inspector input step. The key handler and the contextual
    palette actions share it, so both reach exactly the same routing. *)
-let inspection_step session tile view action =
+let inspection_step_for_tile session tile view action ~diagram_navigation =
   let operation =
     let width, height =
       Option.value_map session.last_dimensions ~default:(80, 24) ~f:(fun dimensions ->
@@ -7024,7 +7024,7 @@ let inspection_step session tile view action =
          in
         let operation =
           match action, operation with
-          | Inspection_view.Back, _ ->
+          | Inspection_view.Back, _ when not diagram_navigation ->
             session.timing_demand <- None;
             operation
           | _, Some (Asic.Operation.Inspect_detail _ | Inspect_analysis_detail _) ->
@@ -7042,6 +7042,18 @@ let inspection_step session tile view action =
         v.generation)
     in
     session.host <- Host.set_inspection session.host tile.id inspection;
+    if diagram_navigation then (
+      let kind =
+        if Option.exists inspection ~f:(fun view -> view.timing_diagram)
+        then "timing-detail"
+        else "timing-paths"
+      in
+      Option.iter
+        (List.find (Host.tiles session.host) ~f:(fun candidate ->
+           String.equal candidate.kind kind
+           && Workspace.Workspace_id.equal candidate.workspace tile.workspace))
+        ~f:(fun candidate ->
+          session.host <- { session.host with focus = Some candidate.id }));
     drive_timing_demand session;
     if Option.is_none (Host.timing_pane session.host tile)
     then
@@ -7060,6 +7072,33 @@ let inspection_step session tile view action =
     ~f:(fun (operation, inspection_request) ->
       Bonsai_term.Effect.of_deferred_thunk (fun () ->
         asic_request ~inspection_request session operation))
+;;
+
+let inspection_step session tile view action =
+  let diagram_navigation =
+    not view.Inspection_view.editing
+    && Option.is_some (Host.timing_pane session.host tile)
+    && (match action with
+        | Inspection_view.Diagram -> true
+        | Back -> view.timing_diagram
+        | _ -> false)
+  in
+  let diagram_target =
+    if diagram_navigation
+    then
+      List.find (Host.tiles session.host) ~f:(fun candidate ->
+        String.equal candidate.kind "timing-detail"
+        && Workspace.Workspace_id.equal candidate.workspace tile.workspace
+        && Option.is_some (Host.timing_pane session.host candidate))
+    else Some tile
+  in
+  match diagram_target with
+  | None when not view.timing_diagram ->
+    session.host
+    <- { session.host with notice = "Show the timing · selected path pane to open a diagram" };
+    Bonsai_term.Effect.Ignore
+  | target ->
+    inspection_step_for_tile session (Option.value target ~default:tile) view action ~diagram_navigation
 ;;
 
 (* Explicit navigation may instantiate the new builtin, never reset an existing layout.
@@ -10168,6 +10207,10 @@ let host_handler_overlays session event ~exit =
         | _, Some (Character 't') -> Some Stage
         | _, Some (Character 'r') -> Some Refresh
         | _, Some (Character 'd') -> Some Info
+        | _, Some (Character 'D') -> Some Diagram
+        | _, Some (Character 'm') -> Some Diagram_largest_increment
+        | Key_press { key = Page `Up; mods = [] }, _ -> Some Page_up
+        | Key_press { key = Page `Down; mods = [] }, _ -> Some Page_down
         | Key_press { key = Arrow `Right; mods = [] }, _ -> Some Page_down
         | Key_press { key = Arrow `Left; mods = [] }, _ -> Some Page_up
         | _ -> None)

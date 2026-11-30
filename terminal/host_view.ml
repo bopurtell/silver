@@ -2910,7 +2910,7 @@ let timing_body
                   (inspection_indicator ~reading view)
               ; text observation_role observation
               ])
-      ; text Muted "Path / endpoint                         Value · reported status"
+      ; text Muted "D diagram · Path / endpoint             Value · reported status"
       ]
     in
     let header = List.take header heading_rows in
@@ -4633,14 +4633,16 @@ let main_hint_text ?(editor_companion_focused = false) host =
         && Option.exists (H.focused host) ~f:(fun tile -> H.editor_kind tile.kind)
      then "Cobalt focus | Space c c commands | Alt+Left / F7 Back | F6 Focus pane | ^C exit"
      else "Silver focus | Alt+Left / F7 Back | F6 Focus editor | Space c c commands")
+  | _, Some (Timing_workspace.Detail, view) when view.timing_diagram ->
+    "D/Esc return | m largest increment | j/k scroll | PgUp/PgDn page | Tab focus | ^C exit"
   | _, Some ((Timing_workspace.Detail | Context), view) when Inspection_view.detail_mode view
     ->
-    "Space c c commands | Tab/Shift-Tab focus | j/k scroll | Esc or Space c x close \
+    "Space c c commands | D diagram | j/k scroll | Esc or Space c x close \
      detail | Ctrl-C exit"
   | _, Some ((Timing_workspace.Detail | Context), _) ->
-    "Space c c commands | Tab/Shift-Tab focus | j/k scroll | Ctrl-C exit"
+    "Space c c commands | Tab/Shift-Tab focus | D diagram | j/k scroll | Ctrl-C exit"
   | _, Some (Paths, _) ->
-    "Space c c commands | Tab/Shift-Tab focus | j/k select | Enter detail | / filter | \
+    "Space c c commands | Tab/Shift-Tab focus | j/k select | Enter detail | D diagram | / filter | \
      Ctrl-C exit"
   | _, None
     when Option.exists (H.focused host) ~f:(fun tile -> String.equal tile.kind "timing")
@@ -12414,6 +12416,49 @@ let%test_unit "Timing rendered footer follows Paths Detail and Context focus" =
         | Detail | Context ->
           assert (Option.equal String.equal next.selected view.selected);
           assert (scroll > 0)))
+;;
+
+let%test_unit "Timing diagram key and palette lead to a selected-path diagram" =
+  let host, data, find, view = contextual_timing_fixture () in
+  let paths = find "timing-paths" and detail = find "timing-detail" in
+  let host = H.set_timing host paths view in
+  assert (String.is_substring (main_hint_text host) ~substring:"D diagram");
+  List.iter [ [], 'D'; [ Event.Modifier.Shift ], 'd' ] ~f:(fun (mods, key) ->
+    match H.decode_event (Key_press { key = ASCII key; mods }) with
+    | Some (Character 'D') -> ()
+    | _ -> assert false);
+  let command =
+    List.find_exn (contextual_fixture_commands host) ~f:(fun c ->
+      String.equal c.id "inspector.diagram")
+  in
+  (match command.action with
+   | Inspector_input (id, Diagram) -> assert (W.Tile_id.equal id paths.id)
+   | _ -> assert false);
+  let diagram, _, operation =
+    Timing_workspace.input ~pane:Paths ~scroll:0 ~width:70 ~height:10 view Diagram
+  in
+  assert (Option.is_some operation);
+  let host = H.set_timing host detail diagram in
+  let host = { host with focus = Some detail.id } in
+  let screen = plain_text (render host data { Dimensions.width = 180; height = 40 }) in
+  assert (String.is_substring screen ~substring:"Selected path diagram");
+  assert (String.is_substring screen ~substring:"D/Esc return");
+  assert (String.is_substring screen ~substring:"m largest increment");
+  assert (match H.decode_event (Key_press { key = ASCII 'm'; mods = [] }) with
+    | Some (Character 'm') -> true
+    | _ -> false);
+  let jump =
+    List.find_exn (contextual_fixture_commands host) ~f:(fun c ->
+      String.equal c.id "inspector.diagram-largest-increment")
+  in
+  (match jump.action with
+   | Inspector_input (id, Diagram_largest_increment) -> assert (W.Tile_id.equal id detail.id)
+   | _ -> assert false);
+  let returned, _, _ =
+    Timing_workspace.input ~pane:Detail ~scroll:0 ~width:70 ~height:10 diagram Back
+  in
+  assert (Option.equal String.equal returned.selected view.selected);
+  assert (not returned.timing_diagram)
 ;;
 
 let%test_unit "artifact keyboard seam dispatches unavailable selection reasons" =

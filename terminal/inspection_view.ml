@@ -39,6 +39,14 @@ type detail_cache =
   ; lines : string array
   }
 
+type timing_diagram_cache =
+  { row : Asic_inspection.Row.t
+  ; detail : Asic_inspection.Detail.t option
+  ; width : int
+  ; lines : string array
+  ; largest_increment_row : int option
+  }
+
 (* The public run can advance without changing execution bytes or index rows. *)
 type observation = Asic.Reference.t * int * string option [@@deriving equal]
 
@@ -74,6 +82,10 @@ type t =
   ; cache : cache option
   ; detail_cache : detail_cache option
   ; timing_detail_lines : (Asic_inspection.Detail.t * string array) option
+  ; timing_diagram : bool
+  (* Render-only, single-entry cache shared by successive views. The key checks the
+     actual report and row, so rendering never changes evidence or selection. *)
+  ; timing_diagram_cache : timing_diagram_cache option ref
   }
 
 let defaults = [ "clocks", "signoff"; "physical", "placement"; "routing", "routing" ]
@@ -118,6 +130,8 @@ let create ?analysis ?scope ?(generation = 0) ?(paths_first = false) ~run ~domai
   ; cache = None
   ; detail_cache = None
   ; timing_detail_lines = None
+  ; timing_diagram = false
+  ; timing_diagram_cache = ref None
   }
 ;;
 
@@ -358,6 +372,8 @@ let normalize (t : t) =
     ; requested = None
     ; detail = None
     ; timing_detail_lines = None
+    ; timing_diagram = false
+    ; timing_diagram_cache = ref None
     ; scroll = 0
     }
 ;;
@@ -430,6 +446,8 @@ let reconcile t (snapshot : Asic.Snapshot.t) =
       ; scroll = 0
       ; detail_cache = None
       ; timing_detail_lines = None
+      ; timing_diagram = false
+      ; timing_diagram_cache = ref None
       }
     else { t with index }
   in
@@ -684,6 +702,8 @@ type input =
   | Refresh
   | Filter
   | Info
+  | Diagram
+  | Diagram_largest_increment
   | Character of char
   | Text of string
   | Backspace
@@ -822,7 +842,8 @@ let input ~width ~height t action =
           ; operation_key = Some (index_key t)
           }
       , Some (operation ~refresh:true t) )
-    | Character _ | Text _ | Backspace | Delete_word -> local t)
+    | Diagram | Diagram_largest_increment | Character _ | Text _ | Backspace | Delete_word ->
+      local t)
 ;;
 
 let rows ?(now = Time_ns.now ()) ~width ~height t =
