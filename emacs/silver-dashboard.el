@@ -193,9 +193,19 @@
              (when (eq tile 'flows) (silver-dashboard--select nil)))))))))
 
 (defun silver-dashboard--move (count)
-  (let ((previous (point)))
-    (forward-line count)
-    (unless (silver-dashboard--row) (goto-char previous)))
+  (when silver-dashboard--rows
+    (let ((first (save-excursion
+                   (goto-char (point-min))
+                   (while (and (not (eobp)) (not (tabulated-list-get-id)))
+                     (forward-line 1))
+                   (point)))
+          (last (save-excursion
+                  (goto-char (point-max))
+                  (forward-line -1)
+                  (point)))
+          (limit (1+ (length silver-dashboard--rows))))
+      (forward-line (max (- limit) (min count limit)))
+      (goto-char (max first (min (point) last)))))
   (when (and silver-dashboard--pending-action
              (not (equal (car silver-dashboard--pending-action)
                          (silver-dashboard--row))))
@@ -204,12 +214,14 @@
     (when (silver-dashboard--row)
       (silver-dashboard--select (silver-dashboard--row)))))
 
-(defun silver-dashboard-next ()
-  "Move to the next row."
-  (interactive) (silver-dashboard--move 1))
-(defun silver-dashboard-previous ()
-  "Move to the previous row."
-  (interactive) (silver-dashboard--move -1))
+(defun silver-dashboard-next (&optional count)
+  "Move forward COUNT rows (one by default)."
+  (interactive "p")
+  (silver-dashboard--move (or count 1)))
+(defun silver-dashboard-previous (&optional count)
+  "Move backward COUNT rows (one by default)."
+  (interactive "p")
+  (silver-dashboard--move (- (or count 1))))
 
 (defun silver-dashboard-activate ()
   "Select a flow, or visit source or show row details."
@@ -412,7 +424,7 @@
 (defun silver-dashboard-keys ()
   "Show dashboard key hints."
   (interactive)
-  (message "Silver: j/k move, r/g refresh, RET select/details, R launch, 1/2/3 focus, TAB cycle, q hide tile, Q hide all, T toggle tile, Esc source, e explorer"))
+  (message "Silver: j/k move (e.g. 10j), r/g refresh, RET select/details, R launch, M-1/2/3 focus, TAB cycle, q hide tile, Q hide all, T toggle tile, Esc source, e explorer"))
 
 (defun silver-dashboard-cycle ()
   "Focus the next tile, including on narrow frames."
@@ -430,13 +442,15 @@
                        ("RET" . silver-dashboard-activate) ("R" . silver-dashboard-launch-row)
                        ("TAB" . silver-dashboard-cycle) ("q" . silver-dashboard-hide-tile)
                        ("Q" . silver-dashboard-hide) ("T" . silver-dashboard-toggle-tile)
-                       ("1" . silver-dashboard-focus-overview)
-                       ("2" . silver-dashboard-focus-stages)
-                       ("3" . silver-dashboard-focus-flows)
+                        ("M-1" . silver-dashboard-focus-overview)
+                        ("M-2" . silver-dashboard-focus-stages)
+                        ("M-3" . silver-dashboard-focus-flows)
                        ("<escape>" . silver-dashboard-source)
                        ("?" . silver-dashboard-keys)
                        ("e" . silver-show)))
       (define-key map (kbd (car binding)) (cdr binding)))
+    (dotimes (digit 10)
+      (define-key map (number-to-string digit) #'digit-argument))
     (define-key map [remap next-line] #'silver-dashboard-next)
     (define-key map [remap previous-line] #'silver-dashboard-previous)
     map))
@@ -446,7 +460,7 @@
   (setq tabulated-list-format [("Item" 20 nil) ("Status" 15 nil) ("Detail" 40 nil)]
         tabulated-list-padding 1
         truncate-lines t
-        mode-line-format '(" ? keys | j/k r RET R | 1/2/3 TAB | q/Q T Esc e"))
+        mode-line-format '(" ? keys | [count]j/k r RET R | M-1/2/3 TAB | q/Q T Esc e"))
   (tabulated-list-init-header))
 
 (with-eval-after-load 'evil

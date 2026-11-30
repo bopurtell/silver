@@ -86,6 +86,9 @@ Sharing advertises only the active project to your local user account.
 An attached project must use a verified local daemon; SSH forwards and other
 unverified endpoints cannot be shared.
 
+The [Emacs companion](../emacs/README.md) reads the same offers. In Emacs,
+use **M-x silver-connect**, select the shared project, and press **Enter**.
+
 ## Author IP, chip targets, and flows
 
 1. Open **Project** and choose **New IP Library…**, **New Module…**,

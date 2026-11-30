@@ -1,6 +1,6 @@
 ;;; silver.el --- Silver hardware workbench for Emacs -*- lexical-binding: t; -*-
 
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "28.2"))
 
 ;;; Commentary:
@@ -12,6 +12,7 @@
 (require 'subr-x)
 (require 'tabulated-list)
 (require 'silver-client)
+(require 'silver-share)
 (require 'silver-data)
 (require 'silver-asic)
 (require 'silver-overview)
@@ -275,62 +276,162 @@
   (tabulated-list-init-header)
   (silver--update-header))
 
-;;;###autoload
-(defun silver-connect (endpoint root)
-  "Connect asynchronously to ENDPOINT for the explicit local project ROOT.
-If ENDPOINT is nil, discover the running Silver daemon."
-  (interactive
-   (progn
-     (unless (or (string-empty-p silver-endpoint)
-                 (member silver-endpoint silver-endpoint-history))
-       (add-to-history 'silver-endpoint-history silver-endpoint))
-     (let ((endpoint (string-trim
-                      (read-string "Silver endpoint (empty = discover): "
-                                   nil 'silver-endpoint-history))))
-       (list (unless (string-empty-p endpoint) endpoint)
-             (read-directory-name "Silver project directory: "
-                                  (if (file-remote-p default-directory)
-                                      (expand-file-name "~/")
-                                    default-directory)
-                                  nil nil)))))
-  (when (file-remote-p root)
-    (user-error "Silver requires a local project directory"))
-  (setq root (expand-file-name root))
-  (when (file-remote-p root)
-    (user-error "Silver requires a local project directory"))
-  (unless (file-directory-p root)
-    (user-error "Project directory does not exist: %s" root))
-  (let ((buffer (get-buffer-create silver--buffer-name))
-        (generation (cl-incf silver--connect-generation)))
-    (with-current-buffer buffer
-      (unless (eq major-mode 'silver-mode)
-        (silver-mode))
-      (setq silver--connecting t
-            silver--state "Connecting…")
-      (silver--update-header))
-    (silver--display buffer)
-    (silver-client-connect
-     endpoint root
+(defvar silver--pending-attempt nil)
+
+(defun silver--cancel-attempt ()
+  (setq silver--pending-attempt nil)
+  (remove-hook 'pre-command-hook #'silver--cancel-on-quit))
+
+(defun silver--cancel-on-quit ()
+  (when (or (equal (this-command-keys-vector) (kbd "C-g"))
+            (memq this-command '(keyboard-quit keyboard-escape-quit
+                                              abort-recursive-edit doom/escape)))
+    (silver--cancel-attempt)))
+
+(defun silver--begin-attempt ()
+  (setq silver--pending-attempt (make-symbol "silver-connect"))
+  (add-hook 'pre-command-hook #'silver--cancel-on-quit)
+  silver--pending-attempt)
+
+(defun silver--verify-connection (connect)
+  "Run CONNECT with success and failure callbacks for a new attempt."
+  (let ((attempt (silver--begin-attempt)))
+    (funcall
+     connect
      (lambda (binding)
-       (when (and (= generation silver--connect-generation)
-                  (buffer-live-p buffer)
-                  (eq (buffer-local-value 'major-mode buffer) 'silver-mode))
-         (with-current-buffer buffer
-            (setq silver--connecting nil
-                  silver--binding binding)
-             (silver-runs)
-             (silver-hide)
-             (silver-dashboard-open binding))))
+       (when (eq attempt silver--pending-attempt)
+         (silver--cancel-attempt)
+         ;; Only a verified replacement invalidates existing dashboard work.
+         (cl-incf silver--connect-generation)
+         (let ((buffer (get-buffer-create silver--buffer-name)))
+           (with-current-buffer buffer
+             (unless (eq major-mode 'silver-mode) (silver-mode))
+             (setq silver--connecting nil silver--binding binding)
+             (silver-runs))
+           (silver-hide)
+           (silver-dashboard-open binding))))
      (lambda (error)
-       (when (and (= generation silver--connect-generation)
-                  (buffer-live-p buffer)
-                  (eq (buffer-local-value 'major-mode buffer) 'silver-mode))
-         (with-current-buffer buffer
-            (setq silver--connecting nil
-                  silver--state (format "Connection failed: %s"
-                                        (silver--error-text error)))
-            (silver--update-header)
-            (message "Silver: %s" silver--state)))))))
+       (when (eq attempt silver--pending-attempt)
+         (silver--cancel-attempt)
+         (message "Silver connection failed: %s" (silver--error-text error)))))))
+
+(defun silver--manual-arguments ()
+  (unless (or (string-empty-p silver-endpoint)
+              (member silver-endpoint silver-endpoint-history))
+    (add-to-history 'silver-endpoint-history silver-endpoint))
+  (let ((endpoint (string-trim
+                   (read-string "Silver endpoint (empty = discover): "
+                                nil 'silver-endpoint-history))))
+    (list (unless (string-empty-p endpoint) endpoint)
+          (read-directory-name "Silver project directory: "
+                               (if (file-remote-p default-directory)
+                                   (expand-file-name "~/")
+                                 default-directory)
+                               nil nil))))
+
+(defun silver--offer-label (offer offers)
+  (let* ((id (plist-get offer :id))
+         (prefix (substring id 0 (min 8 (length id))))
+         (collision (cl-some (lambda (other)
+                               (and (not (equal id (plist-get other :id)))
+                                    (string-prefix-p prefix (plist-get other :id))))
+                             offers)))
+    (format "%s — %s — %s [%s]"
+            (plist-get offer :name) (plist-get offer :root)
+            (plist-get offer :mode) (if collision id prefix))))
+
+(defun silver--offer-local-length (offer directory)
+  (let ((root (plist-get offer :root)))
+    (if (and directory (stringp root) (not (file-remote-p root))
+             (string-prefix-p (file-name-as-directory root) directory))
+        (length root)
+      0)))
+
+(defun silver--offer-completion-table (choices)
+  "Complete CHOICES in their existing order, including in Vertico."
+  (lambda (string predicate action)
+    (if (eq action 'metadata)
+        '(metadata (display-sort-function . identity)
+                   (cycle-sort-function . identity))
+      (complete-with-action action choices string predicate))))
+
+(defun silver--choose-offer (attempt offers directory &optional failure)
+  (when (eq attempt silver--pending-attempt)
+    ;; Never nest a delayed chooser inside another minibuffer session.
+    (if (active-minibuffer-window)
+        (progn (silver--cancel-attempt)
+               (message "Silver discovery cancelled; run silver-connect again"))
+      (let* ((attempt (silver--begin-attempt))
+             (inhibit-quit nil)
+             (default-directory directory)
+             (local-directory (unless (file-remote-p directory)
+                                (ignore-errors
+                                  (file-name-as-directory (file-truename directory)))))
+             (ordered (cl-stable-sort (copy-sequence offers)
+                                      (lambda (a b)
+                                        (> (silver--offer-local-length a local-directory)
+                                           (silver--offer-local-length b local-directory)))))
+             (manual "Manual connection…")
+             (choices (append (mapcar (lambda (offer)
+                                        (cons (silver--offer-label offer offers) offer))
+                                     ordered)
+                              (list (cons manual nil))))
+             (prompt (cond (failure (format "Silver discovery failed (%s); connect" failure))
+                           (offers "Connect to Silver share")
+                           (t "No active Silver shares; connect"))))
+        (condition-case nil
+            (let ((choice (completing-read (format-prompt prompt (caar choices))
+                                           (silver--offer-completion-table choices)
+                                           nil t nil nil (caar choices))))
+              (when (eq attempt silver--pending-attempt)
+                (silver--cancel-attempt)
+                (cond ((equal choice manual)
+                       (apply #'silver-connect (silver--manual-arguments)))
+                      ((cdr (assoc choice choices))
+                       (let ((offer (cdr (assoc choice choices))))
+                         (silver--verify-connection
+                          (lambda (success failure)
+                            (silver-share-connect offer success failure))))))))
+          (quit (when (eq attempt silver--pending-attempt)
+                  (silver--cancel-attempt))))))))
+
+;;;###autoload
+(defun silver-discover ()
+  "Choose an active Share with Cobalt offer, or connect manually."
+  (interactive)
+  (let ((attempt (silver--begin-attempt))
+        (directory default-directory))
+    (message "Discovering Silver shares… (C-g to cancel)")
+    (silver-share-list
+     (lambda (offers)
+       (run-at-time 0 nil #'silver--choose-offer attempt offers directory))
+     (lambda (error)
+       (run-at-time 0 nil #'silver--choose-offer attempt nil directory
+                    (silver--error-text error))))))
+
+;;;###autoload
+(defun silver-connect (&optional endpoint root manual)
+  "Choose an active share interactively, or connect to ENDPOINT and ROOT.
+With a prefix argument, prompt for a manual endpoint and local directory.
+For explicit ROOT, nil ENDPOINT discovers the running Silver daemon."
+  (interactive (list nil nil current-prefix-arg))
+  (cond
+   (manual
+    (silver--cancel-attempt)
+    (apply #'silver-connect (silver--manual-arguments)))
+   ((null root) (silver-discover))
+   (t
+    (silver--cancel-attempt)
+    (when (file-remote-p root)
+      (user-error "Silver requires a local project directory"))
+    (setq root (expand-file-name root))
+    (when (file-remote-p root)
+      (user-error "Silver requires a local project directory"))
+    (unless (file-directory-p root)
+      (user-error "Project directory does not exist: %s" root))
+    (silver--verify-connection
+     (lambda (success failure)
+       (silver-client-connect endpoint root success failure))))))
 
 (provide 'silver)
 ;;; silver.el ends here

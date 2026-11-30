@@ -5,23 +5,13 @@ Runner in a band below it. The separate run explorer remains available for
 inspecting retained evidence. This package uses the local Silver daemon;
 it doesn't require Cobalt, a Spacemacs layer, or a Git repository.
 You'll need Emacs 28.2 or newer and `curl` 7.76 or newer on Emacs's executable path.
+Local share discovery also uses Python 3.
 
 ## Try it with no configuration
 
-1. Start a [Silver daemon](../docs/project_workflows.md#attach-to-a-persistent-daemon)
-   in the project's normal build environment:
-
-   ```sh
-   silver-daemon --port 8080
-   ```
-
-   If you already use a persistent daemon, reuse its endpoint. To see runs
-   from the Silver terminal alongside Emacs, attach both to the same daemon.
-   For example, from the design directory:
-
-   ```sh
-   ag --connect http://127.0.0.1:8080 --project-root "$PWD"
-   ```
+1. Open the project in `ag`. In its command palette choose **Share with
+   Cobalt…** and confirm. This publishes a local editor share; Cobalt does
+   not need to be running.
 
 2. From this repository, open Emacs with the package on its load path:
 
@@ -29,18 +19,28 @@ You'll need Emacs 28.2 or newer and `curl` 7.76 or newer on Emacs's executable p
    emacs -Q -L "$PWD/emacs" -l silver path/to/your/source.ml
    ```
 
-3. Use `M-x silver-connect`, enter `http://127.0.0.1:8080`, and choose the
-   hardware project directory (the directory you'd open in Silver). Switching
-   source buffers doesn't change this binding. A new project may have no runs;
-   open a project with retained evidence to explore a populated checklist.
-   If the daemon published its standard discovery record, leave the endpoint
-   blank to find it. This uses the daemon record, not Cobalt's editor-share menu.
+3. In the Emacs instance you want to connect, run `M-x silver-connect`.
+   Select the shared session in the completion list and press `RET`. Offers
+   matching the current buffer's project appear first and the first offer is
+   the default for `RET`, including with standard Emacs completion and Vertico
+   in Doom. Each entry shows its project name, canonical directory, mode, and
+   a unique short ID (the full ID if prefixes collide). The share supplies both
+   the endpoint and the project; no path entry is needed. Pick another share
+   with the same command whenever you want to switch projects.
+   Stopping sharing in `ag` removes the offer for new connections; it doesn't
+   disconnect a client already attached.
+
+To connect to an unshared [persistent daemon](../docs/project_workflows.md#attach-to-a-persistent-daemon),
+choose **Manual connection…** at the end of the list, or use
+`C-u M-x silver-connect` for manual entry. Enter its loopback HTTP URL
+(or leave it blank to use its daemon discovery record), then choose the
+project directory.
 
 ## Install
 
 With Emacs 28.2 or newer, run `make -C emacs install` from the Silver checkout,
 then start Emacs and use `M-x silver-connect`. To distribute the package, run
-`make -C emacs package`; the resulting `_build/emacs/silver-0.2.0.tar` can be
+`make -C emacs package`; the resulting `_build/emacs/silver-0.3.0.tar` can be
 installed with `M-x package-install-file`. Spacemacs users can use the same
 package and commands.
 
@@ -60,8 +60,8 @@ frames show all three buffers; a narrow frame shows one tile at a time.
 
 | Key in a tile | Action |
 | --- | --- |
-| `Tab` or `1` / `2` / `3` | Cycle or focus Overview / Stage Checklist / Flow Runner. |
-| `j` / `k`, arrows | Move the selection. Moving in Flow Runner updates the checklist. |
+| `Tab` or `M-1` / `M-2` / `M-3` | Cycle or focus Overview / Stage Checklist / Flow Runner. |
+| `j` / `k`, arrows | Move down / up. Type `10j` or `10k` to move ten rows, stopping at the last or first row. In Flow Runner, the checklist follows the flow you land on. |
 | `r` | Refresh this tile. Visible stage evidence also refreshes periodically (`silver-dashboard-stage-refresh-interval`). |
 | `R` | Confirm a suite/variant launch, launch through an advertised stage, or review and confirm a flow plan. Silver runs saved project inputs. |
 | `RET` | Select a flow, visit the declaration when available, or inspect row details. |
@@ -104,4 +104,5 @@ make -C emacs test-live
 ```
 
 The smoke tests use temporary simulation and ASIC projects to check browsing,
-source jumps, and explicit launches without touching your design or run state.
+source jumps, and explicit launches. The sharing test also uses the installed
+`ag` to publish and withdraw offers in isolated embedded and attached sessions.
