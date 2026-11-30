@@ -30,8 +30,61 @@ let profile_items chip flows =
         ]))
 ;;
 
+let local_directory ~root directory =
+  let valid =
+    String.equal directory "."
+    || List.for_all (String.split directory ~on:'/') ~f:(fun part ->
+         not (List.mem [ ""; "."; ".."; "_build" ] part ~equal:String.equal)
+         && String.for_all part ~f:(fun c ->
+           Char.to_int c >= 32 && Char.to_int c <> 127 && not (Char.equal c '\\')))
+  in
+  valid
+  && Option.value
+       (Option.try_with (fun () ->
+          let root = Filename_unix.realpath root in
+          let full = Filename_unix.realpath (Filename.concat root directory) in
+          (String.equal root full
+           || String.is_prefix full ~prefix:(if String.equal root "/" then root else root ^ "/"))
+          && Poly.equal (Core_unix.stat full).st_kind S_DIR))
+       ~default:false
+;;
+
+let browse_directory ~local_project directory =
+  Option.value_map local_project ~default:[] ~f:(fun (project, root) ->
+    if local_directory ~root directory
+    then [ H.command "browser.files" "Browse files" directory (Browse_files (project, directory)) ]
+    else [])
+;;
+
+let chip_owner_directory ~chip executable =
+  let parts = String.split executable ~on:'/' in
+  match parts with
+  | [ "asics"; name; "cli"; "chip.exe" ] when String.equal name chip ->
+    "asics/" ^ name
+  | _ -> Filename.dirname executable
+;;
+
+let chip_directories ~root =
+  Option.value
+    (Option.try_with (fun () ->
+       let path = Filename.concat root "hardcaml-asic-targets.json" in
+       if not (String.equal (Filename_unix.realpath path) path)
+          || not (Poly.equal (Core_unix.stat path).st_kind S_REG)
+       then []
+       else
+         Option.value_map
+           (Silver_backend.Authoring_chip.recognized_catalog (In_channel.read_all path))
+           ~default:[]
+           ~f:(fun (_, _, entries) ->
+             List.map entries ~f:(fun (chip, executable) ->
+               chip, chip_owner_directory ~chip executable))))
+    ~default:[]
+;;
+
 let catalog
   ?(build_tool = Presentation.Build_tool.Dune)
+  ?(browse_directory = fun _ -> [])
+  ?(chip_directory = fun _ -> None)
   ?share
   ?ip
   ?new_module
@@ -43,7 +96,8 @@ let catalog
     "Project"
     (Option.to_list ip @ Option.to_list new_module @ Option.to_list share)
   :: (List.map libraries ~f:(fun (name, dir) ->
-         item ("IP library: " ^ name) dir (H.library_authoring_commands ~build_tool dir))
+         item ("IP library: " ^ name) dir
+           (H.library_authoring_commands ~build_tool dir @ browse_directory dir))
       @ Option.value_map asic ~default:[] ~f:(fun s ->
         List.concat_map s.chips ~f:(fun chip ->
           let active =
@@ -53,15 +107,16 @@ let catalog
           item
             ("Chip: " ^ chip.id)
             chip.id
-            (H.command "project.new-flow" "New Flow…" "new flow" (New_flow (Some chip.id))
-             :: Option.to_list
-                  (Option.some_if
-                     (not active)
-                     (H.command
-                        "browser.profiles"
-                        "Browse flows and profiles…"
-                        "read only"
-                        (Browse_chip_profiles chip.id))))
+            ((H.command "project.new-flow" "New Flow…" "new flow" (New_flow (Some chip.id))
+              :: Option.to_list
+                   (Option.some_if
+                      (not active)
+                      (H.command
+                         "browser.profiles"
+                         "Browse flows and profiles…"
+                         "read only"
+                         (Browse_chip_profiles chip.id))))
+             @ Option.value_map (chip_directory chip.id) ~default:[] ~f:browse_directory)
           ::
           (if active
            then profile_items chip.id (List.map s.flows ~f:(fun f -> f.id, f.profiles))
@@ -131,7 +186,9 @@ let receive_owner t ~chip ~parent = function
       List.concat_map t.items ~f:(fun i ->
         if phys_equal i parent
         then
-          { i with commands = List.take i.commands 1 }
+          { i with
+            commands = List.filter i.commands ~f:(fun c -> not (String.equal c.id "browser.profiles"))
+          }
           ::
           (if List.is_empty children
            then [ item "    No flows advertised" chip [] ]
@@ -578,6 +635,34 @@ let render ?(hints = false) t appearance d background =
 ;;
 
 module%test Permanent_project_window = struct
+  let%test_unit "directory actions are local and preserve authoring defaults" =
+    let project = Silver_protocol.Project_id.of_string "browse-project" in
+    let local_project = Some (project, Filename_unix.realpath ".") in
+    let browse = browse_directory ~local_project in
+    let actions =
+      catalog ~browse_directory:browse ~libraries:[ "local", "." ] None
+      |> List.last_exn
+      |> fun item -> item.commands
+    in
+    let authoring = H.library_authoring_commands "." in
+    assert (
+      List.equal String.equal
+        (List.map actions ~f:(fun c -> c.id))
+        (List.map authoring ~f:(fun c -> c.id) @ [ "browser.files" ]));
+    (match (List.last_exn actions).action with
+     | Browse_files (id, ".") -> assert (Silver_protocol.Project_id.equal project id)
+     | _ -> assert false);
+    List.iter [ ""; ".."; "/"; "_build"; "a/../b"; "nonexistent-directory-for-browser-test" ]
+      ~f:(fun path -> assert (List.is_empty (browse path)));
+    assert (List.is_empty (browse_directory ~local_project:None "."))
+  ;;
+
+  let%test_unit "chip owner follows the registered executable rather than the chip ID" =
+    assert (String.equal (chip_owner_directory ~chip:"demo" "asics/demo/cli/chip.exe") "asics/demo");
+    assert (String.equal (chip_owner_directory ~chip:"demo" "source/design/project.exe") "source/design");
+    assert (String.equal (chip_owner_directory ~chip:"demo" "asic_demo/project.exe") "asic_demo")
+  ;;
+
   let state =
     let capture : H.capture =
       { session = H.W.Session_id.of_string "browser"

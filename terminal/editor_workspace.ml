@@ -21,11 +21,15 @@ type origin =
   ; workspace : Workspace.Workspace_id.t
   }
 
+type target =
+  | Location of Location.t
+  | Directory of string
+
 type t =
   { mutable origin : origin option
   ; mutable key : int option
   ; mutable companion_focused : bool
-  ; mutable pending : (unit ref * int * Location.t) option
+  ; mutable pending : (unit ref * int * target) option
   ; mutable intent : unit ref
   ; mutable prefix : Workspace.Tile_id.t option
   }
@@ -41,11 +45,14 @@ let cancel t =
   t.prefix <- None
 ;;
 
-let open_location t ~revision location =
+let open_target t ~revision target =
   let token = ref () in
   t.intent <- token;
-  t.pending <- Some (token, revision, location)
+  t.pending <- Some (token, revision, target)
 ;;
+
+let open_location t ~revision location = open_target t ~revision (Location location)
+let open_directory t ~revision path = open_target t ~revision (Directory path)
 
 let request ~(project : project) (location : Location.t) =
   if not (Project_id.equal project.id location.project)

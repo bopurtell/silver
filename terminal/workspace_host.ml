@@ -113,6 +113,7 @@ type action =
   | Editor_open of Editor_location.Location.t
   | Module_jump of Silver_backend.Module_jump.Offer.t
   | Browse_chip_profiles of string
+  | Browse_files of Project_id.t * string
   | Setup_project
   | Setup_asic
   | Choose_ip_template

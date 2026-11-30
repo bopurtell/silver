@@ -5,6 +5,22 @@ palette (**Space c c**). The browser opens over the workspace you're inspecting.
 At 80 columns, Objects appears above Actions; on wider terminals the lists sit
 side by side.
 
+### Browse an IP's files
+
+Select the IP library under **Objects**, press **Enter** to move to its
+actions, then choose **Browse files**. Silver switches to the embedded editor
+and opens the owner's directory in Oil, Cobalt's file browser. Press **Enter**
+on a file to edit it, or on a directory to explore it. For example, in
+`hardcaml_networking`, browsing the MII library takes you to `ip/mii/`, with
+the MAC source and its `test/` directory side by side.
+
+Browsing keeps your existing editor buffers. The project root, project-wide
+search, and selected build or test target stay the same. **Browse files**
+is available only when the editor has local access to the owner's source
+directory; a daemon-only project path is not treated as a local path.
+
+### Manage targets and libraries
+
 For a Classic Bluespec starter, see [Add reusable IP inside the
 project](bluespec_classic.md#add-reusable-ip-inside-the-project). You do not
 need to create a second Silver project to author another block.

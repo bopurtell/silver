@@ -119,7 +119,7 @@ for test quick launch, stage and flow controls, and watching a retained attempt.
 ## Build and verify
 
 Use a [Cobalt](https://github.com/bopurtell/cobalt) checkout that provides
-`cobalt.hosted` with file open, workspace LSP, `Layout`, reactive appearance,
+`cobalt.hosted` with `open_location` and `open_directory`, workspace LSP, `Layout`, reactive appearance,
 and hosted palette commands. Build both checkouts with the same OCaml switch
 and Bonsai/Bonsai_term versions. From the Cobalt checkout:
 

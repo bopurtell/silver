@@ -7485,6 +7485,16 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
     | Editor_open location ->
       Editor_workspace.open_location session.editor ~revision:session.navigation_revision location;
       Effect.Ignore
+    | Browse_files (project, directory) ->
+      (match editor_project session with
+       | Some local
+         when Project_id.equal local.id project
+              && Browser.local_directory ~root:local.root directory ->
+         session.browser <- None;
+         Editor_workspace.open_directory session.editor ~revision:session.navigation_revision directory
+       | _ ->
+         session.host <- { session.host with notice = "Local project directory is unavailable" });
+      Effect.Ignore
     | Module_jump offer ->
       let jump = Jump.capture offer in
       let token = ref () in
@@ -7504,7 +7514,7 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
         then (
           match Jump.Response.resolution response with
           | Direct location ->
-            session.editor.pending <- Some (token, navigation_revision, location)
+            session.editor.pending <- Some (token, navigation_revision, Location location)
           | Unavailable reason -> session.host <- { session.host with notice = reason }
           | Ambiguous candidates ->
             let commands = List.mapi candidates ~f:(fun i (candidate : Jump.Candidate.t) ->
@@ -8087,12 +8097,26 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
              ( library_commands session ~f:(fun label dir -> label, dir)
              , match build_tool with Dune -> session.asic | Bazel -> None )
          in
+         let local_project =
+           Option.map (editor_project session) ~f:(fun project -> project.id, project.root)
+         in
+         let chip_directories =
+           if Option.exists asic ~f:(fun snapshot -> not (List.is_empty snapshot.chips))
+           then
+             Option.value_map local_project ~default:[] ~f:(fun (_, root) ->
+               Browser.chip_directories ~root)
+           else []
+         in
          session.browser_epoch <- session.context_epoch;
          session.browser <-
            Some
              (Browser.create
                 captured
-                (Browser.catalog ~build_tool ?ip ?new_module ~share:share_command ~libraries asic));
+                (Browser.catalog ~build_tool ?ip ?new_module ~share:share_command ~libraries
+                   ~browse_directory:(Browser.browse_directory ~local_project)
+                   ~chip_directory:(fun chip ->
+                     List.Assoc.find chip_directories chip ~equal:String.equal)
+                   asic));
          Effect.Ignore)
     | Browse_chip_profiles chip ->
       (match session.browser, session.opened with
@@ -11093,28 +11117,42 @@ let tui
               when not (phys_equal token owner.intent) || revision <> session.navigation_revision ->
               owner.pending <- None;
               `Idle
-            | Some (token, revision, location) ->
+            | Some (token, revision, target) ->
+              let relative_path =
+                match target with
+                | Editor_workspace.Location location -> location.relative_path
+                | Directory path -> path
+              in
               let request =
                 let open Or_error.Let_syntax in
                 let%bind project =
                   Result.of_option active_project
                     ~error:(Error.of_string "Embedded editing requires a local Silver project")
                 in
-                let%bind request = Editor_workspace.request ~project location in
+                let%bind request =
+                  match target with
+                  | Location location ->
+                    Or_error.map (Editor_workspace.request ~project location) ~f:(fun request ->
+                      `Location request)
+                  | Directory path ->
+                    if Browser.local_directory ~root:project.root path
+                    then Ok (`Directory (Filename.concat project.root path))
+                    else Or_error.error_string "Local project directory is unavailable"
+                in
                 let%map entry = Editor_workspace.mount mounts owner project in
                 entry, request
               in
               (match request with
                | Error error ->
                  owner.pending <- None;
-                 report_editor_error ~relative_path:location.relative_path session error;
+                  report_editor_error ~relative_path session error;
                  `Changed
                | Ok (entry, request) ->
                  (match Map.find editors entry.key with
                   | None -> `Idle (* The new graph slot stabilizes in the next frame. *)
                   | Some editor ->
                     owner.pending <- None;
-                     `Open (token, revision, entry, request, editor)))))
+                    `Open (token, revision, entry, request, editor, relative_path)))))
      in
      match next with
      | `Idle -> Effect.Ignore
@@ -11125,9 +11163,14 @@ let tui
          ; Editor_workspace.release mounts key editor
          ; Effect.of_deferred_thunk (fun () -> save_navigation_preferences session)
          ]
-      | `Open (token, revision, entry, request, editor) ->
+      | `Open (token, revision, entry, request, editor, relative_path) ->
        let%bind.Effect result =
-         editor.open_location request
+         match request with
+         | `Directory path -> editor.open_directory path
+         | `Location request ->
+           let%map.Effect result = editor.open_location request in
+           Result.map_error (Result.map result ~f:(fun _ -> ()))
+             ~f:Cobalt_hosted.Open_location.to_error
        in
        let current () =
          phys_equal token session.editor.intent
@@ -11137,9 +11180,8 @@ let tui
        if not (current ()) then Effect.Ignore
        else
          (match result with
-          | Error failure ->
-            report_editor_error ~relative_path:request.relative_file session
-              (Cobalt_hosted.Open_location.to_error failure);
+          | Error error ->
+            report_editor_error ~relative_path session error;
             invalidate update_revision
           | Ok _ ->
             let id = Workspace.Editor.workspace_id in

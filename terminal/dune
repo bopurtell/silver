@@ -223,6 +223,16 @@
  (deps (alias test-editor-pty)))
 
 (rule
+ (alias test-browse-files-pty)
+ (deps (sandbox always) test_browse_files_pty.py ../test/support/__init__.py
+    ../test/support/screen.py ../test/support/terminal.py)
+ (action (run python3 -B %{dep:test_browse_files_pty.py} --silver %{exe:main.exe})))
+
+(alias
+ (name runtest)
+ (deps (alias test-browse-files-pty)))
+
+(rule
  (alias test-editor-palette-pty)
  (deps (sandbox always) test_editor_palette_pty.py ../test/support/__init__.py
     ../test/support/screen.py ../test/support/terminal.py)
