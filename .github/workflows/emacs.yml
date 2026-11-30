@@ -1,0 +1,26 @@
+name: Emacs companion
+
+on:
+  pull_request:
+    paths: ['emacs/**', '.github/workflows/emacs.yml']
+  push:
+    branches: [oxcaml]
+    paths: ['emacs/**', '.github/workflows/emacs.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  companion:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y emacs-nox
+      - run: make -C emacs test install
+      - name: Load the installed package through its autoload
+        run: |
+          emacs -Q --batch --eval "(progn (package-initialize)
+            (unless (autoloadp (symbol-function 'silver-connect)) (error \"Missing autoload\"))
+            (require 'silver))"

@@ -42,6 +42,8 @@ also work without Silver.
 
 - [Cobalt editor](cobalt_editor.md) — open source locations, configure the embedded
   editor, or connect a separate Cobalt window.
+- [Emacs companion](../emacs/README.md) — browse Silver runs, stage evidence,
+  and tests in an Emacs side window.
 - [Terminal controls](terminal_controls.md#controls), [shared project terminal](terminal_controls.md#shared-project-terminal),
   and [linked and independent run contexts](run_contexts.md).
 - [Themes and appearance](appearance_presets.md), [identifier compression](identifier_compression.md),
