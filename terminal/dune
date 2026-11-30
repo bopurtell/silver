@@ -43,6 +43,7 @@
   evidence_time_view
   execution_time_view
   inspection_view
+  timing_path_diagram
   timing_workspace
   timing_demand
   timing_preload

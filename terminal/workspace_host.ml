@@ -5003,7 +5003,7 @@ let close_inspector t =
         ~scroll:(local t tile.id).scroll
         ~width:1
         ~height:1
-        view
+        { view with timing_diagram = false }
         Inspection_view.Back
     in
     let t = set_timing t tile closed in
@@ -5100,6 +5100,31 @@ let inspector_key_commands t (tile : W.Tile.t) =
         Info
         (reason (fun v -> if v.info then Some "source view already open" else None))
     ]
+    @ (if Option.is_some (timing_pane t tile)
+       then
+         [ key
+             "diagram"
+             "Timing: Toggle selected path diagram (D)"
+             "draw path schematic diagram"
+             Diagram
+             (reason (fun v ->
+                if List.exists (Inspection_view.visible v) ~f:(fun row ->
+                     Timing_workspace.is_path row
+                     && Option.equal String.equal v.selected (Some row.id))
+                then None
+                else Some "no timing path selected"))
+         ]
+       else [])
+    @ (match timing_pane t tile, view with
+       | Some Detail, Some view when view.timing_diagram ->
+         [ key
+             "diagram-largest-increment"
+             "Timing: Jump to largest reported increment (m)"
+             "diagram maximum delay stage"
+             Diagram_largest_increment
+             None
+         ]
+       | _ -> [])
 ;;
 
 (* Run-scoped tiles: reuse the existing Browse_* actions for the tile's own run. *)
@@ -5845,9 +5870,13 @@ let decode_event (event : Bonsai_term.Event.t) : input option =
      | Paste `End -> Some Paste_end
      | Key_press { key = Tab; mods = [ Shift ] } -> Some Focus_previous
      | Key_press { key = ASCII ('r' | 'R'); mods = [ Shift ] } -> Some (Character 'R')
+     | Key_press { key = ASCII ('d' | 'D'); mods = [ Shift ] } -> Some (Character 'D')
      | Key_press { key = Uchar value; mods = [ Shift ] }
        when Uchar.equal value (Uchar.of_char 'r') || Uchar.equal value (Uchar.of_char 'R')
        -> Some (Character 'R')
+     | Key_press { key = Uchar value; mods = [ Shift ] }
+       when Uchar.equal value (Uchar.of_char 'd') || Uchar.equal value (Uchar.of_char 'D')
+       -> Some (Character 'D')
      | Key_press { key = ASCII ('u' | 'U'); mods = [ Ctrl ] } -> Some Clear_filter
      (* Silver keeps CR and LF distinct on its shared physical terminal so
         Cobalt can distinguish physical Enter from Ctrl-J. In Silver panes both

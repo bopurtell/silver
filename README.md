@@ -193,8 +193,8 @@ Inspect VCD traces directly in Silver, browse signals, and navigate simulation t
 
 ### Timing
 
-Browse reported timing paths by slack, inspect the selected path's STA report,
-and trace the evidence back to its ASIC execution.
+Browse timing paths by slack, view a diagram of the cells on a selected path,
+and inspect the underlying STA report.
 
 ![Silver Timing showing 1020 timing paths and a selected post-routing STA report.](docs/images/silver-timing.png)
 

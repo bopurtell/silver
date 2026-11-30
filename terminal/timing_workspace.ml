@@ -358,27 +358,80 @@ let detail_body (t : t) =
                | _ -> detail_lines detail.text)))
 ;;
 
-let detail_page ?(presentation = Tile_presentation.defaults) ~scroll ~width ~height t =
-  let prefix = semantic_prefix ~presentation ~pane:Detail ~width t |> Array.of_list in
-  let body = detail_body t in
+let diagram_body ~width ~row (t : t) =
+  let equal_detail a b = phys_equal a b || Asic_inspection.Detail.equal a b in
+  match !(t.timing_diagram_cache) with
+  | Some cached
+    when cached.width = width
+         && (phys_equal cached.row row || Asic_inspection.Row.equal cached.row row)
+         && Option.equal equal_detail cached.detail t.detail ->
+    (* Reconciliation can publish equal records with new physical identities. Keep
+       the latest references so the next frame does not compare the report text. *)
+    if not (phys_equal cached.row row && Option.equal phys_equal cached.detail t.detail)
+    then t.timing_diagram_cache := Some { cached with row; detail = t.detail };
+    cached.lines, cached.largest_increment_row
+  | _ ->
+    let lines, largest_increment_row =
+      Timing_path_diagram.render ~width ~row ~detail:t.detail
+    in
+    let lines = Array.of_list lines in
+    t.timing_diagram_cache
+    := Some { row; detail = t.detail; width; lines; largest_increment_row };
+    lines, largest_increment_row
+;;
+
+let diagram_sections ~width (t : t) =
+  let title = "Selected path diagram · D/Esc return" in
+  match selected_row t with
+  | None -> [| title; "No selected timing path" |], [||], None
+  | Some row ->
+    let prefix =
+      match t.detail with
+      | Some detail when Option.is_none detail.error -> [| title |]
+      | _ -> Array.append [| title |] (detail_body t)
+    in
+    let body, largest_increment_row = diagram_body ~width ~row t in
+    prefix, body, largest_increment_row
+;;
+
+let diagram_page ~scroll ~width ~height t =
+  let prefix, body, _ = diagram_sections ~width t in
   let header = Array.length prefix in
   let length = header + Array.length body in
   let height = Int.max 0 height in
   let start = Int.clamp_exn scroll ~min:0 ~max:(Int.max 0 (length - height)) in
-  let compress = presentation.string_compression in
   List.init (Int.min height (length - start)) ~f:(fun i ->
     let offset = start + i in
+    (* The renderer already sanitizes and bounds its glyph rows to [width]. *)
     if offset < header
-    then prefix.(offset)
-    else (
-      let index = offset - header in
-      let line = body.(index) in
-      let line =
-        if index = 0 && String.is_prefix line ~prefix:"/"
-        then Presentation.source_path ~compress line
-        else Presentation.report_source_header ~compress line
-      in
-      Payload, clip_line ~sanitize:false ~width line))
+    then Payload, clip_line ~width prefix.(offset)
+    else Payload, body.(offset - header))
+;;
+
+let detail_page ?(presentation = Tile_presentation.defaults) ~scroll ~width ~height t =
+  if t.Inspection_view.timing_diagram
+  then diagram_page ~scroll ~width ~height t
+  else (
+    let prefix = semantic_prefix ~presentation ~pane:Detail ~width t |> Array.of_list in
+    let body = detail_body t in
+    let header = Array.length prefix in
+    let length = header + Array.length body in
+    let height = Int.max 0 height in
+    let start = Int.clamp_exn scroll ~min:0 ~max:(Int.max 0 (length - height)) in
+    let compress = presentation.string_compression in
+    List.init (Int.min height (length - start)) ~f:(fun i ->
+      let offset = start + i in
+      if offset < header
+      then prefix.(offset)
+      else (
+        let index = offset - header in
+        let line = body.(index) in
+        let line =
+          if index = 0 && String.is_prefix line ~prefix:"/"
+          then Presentation.source_path ~compress line
+          else Presentation.report_source_header ~compress line
+        in
+        Payload, clip_line ~sanitize:false ~width line)))
 ;;
 
 let context_page ?presentation ?now ~scroll ~width ~height t =
@@ -481,8 +534,8 @@ let rows
          (List.take
             [ status
             ; query
-            ; "Enter detail · / filter · s sort · c/g/p axes · v near · t stage · r \
-               refresh"
+            ; "Enter detail · D diagram · / filter · s sort · c/g/p axes · v near · t \
+               stage · r refresh"
             ; "Value / unit · reported status · reported endpoints / path"
             ]
             header_height)
@@ -511,11 +564,42 @@ let input
   action
   =
   match pane, action with
+  | _, Inspection_view.Diagram when not t.editing ->
+    if t.timing_diagram
+    then { t with timing_diagram = false }, 0, None
+    else (
+      match selected_row t with
+      | Some row when is_path row ->
+        if Option.exists t.detail ~f:(fun detail -> Option.is_none detail.error)
+        then { t with timing_diagram = true }, 0, None
+        else
+          let next, operation = Inspection_view.input ~width ~height t Open in
+          { (Option.value next ~default:t) with timing_diagram = true }, 0, operation
+      | _ -> t, scroll, None)
+  | _, Back when t.timing_diagram && not t.editing ->
+    { t with timing_diagram = false }, 0, None
+  | Detail, Open when t.timing_diagram && not t.editing ->
+    let next, operation = Inspection_view.input ~width ~height t Open in
+    { (Option.value next ~default:t) with timing_diagram = true }, 0, operation
+  | Detail, Diagram_largest_increment when t.timing_diagram && not t.editing ->
+    let prefix, body, largest_increment_row = diagram_sections ~width t in
+    let scroll =
+      match largest_increment_row with
+      | Some target when height > 0 && target >= 0 && target < Array.length body ->
+        let header = Array.length prefix in
+        let context = Int.min 2 (height / 2) in
+        let last = Int.max 0 (header + Array.length body - height) in
+        Int.clamp_exn (header + target - context) ~min:0 ~max:last
+      | _ -> scroll
+    in
+    t, scroll, None
+  | _, Diagram_largest_increment -> t, scroll, None
   | _, Inspection_view.Back ->
     ( { t with
         requested = None
       ; detail = None
       ; timing_detail_lines = None
+      ; timing_diagram_cache = ref None
       ; info = false
       ; generation = t.generation + 1
       ; operation_key = None
@@ -533,9 +617,14 @@ let input
       | _ -> Int.max 1 height
     in
     let length =
-      if equal_pane pane Detail
-      then List.length (semantic_prefix ~presentation ~pane ~width t)
-           + Array.length (detail_body t)
+      if equal_pane pane Detail && t.timing_diagram
+      then (
+        let prefix, body, _ = diagram_sections ~width t in
+        Array.length prefix + Array.length body)
+      else if equal_pane pane Detail
+      then
+        List.length (semantic_prefix ~presentation ~pane ~width t)
+        + Array.length (detail_body t)
       else List.length (rows ~presentation ~pane ~scroll:0 ~width ~height:Int.max_value t)
     in
     let last = Int.max 0 (length - height) in
@@ -558,7 +647,131 @@ let input
         ; operation_key = t.operation_key
         }
     in
+    let next =
+      if changed || Option.is_some operation
+      then { next with timing_diagram = false; timing_diagram_cache = ref None }
+      else next
+    in
     next, scroll, operation
+;;
+
+let%test_unit "diagram row cache invalidates on exact report, row and width changes" =
+  let run = Asic_snapshot_fixture.run_a in
+  let row = Timing_path_diagram.test_row in
+  let t = create ~generation:1 ~run ~stage:"signoff" in
+  let detail : Asic_inspection.Detail.t =
+    { run
+    ; domain = "timing"
+    ; stage = "signoff"
+    ; source_digest = "source-digest"
+    ; row_id = row.id
+    ; text = Timing_path_diagram.test_text
+    ; error = None
+    }
+  in
+  let t = { t with detail = Some detail } in
+  let first, marker = diagram_body ~width:80 ~row t in
+  let contains lines text =
+    Array.exists lines ~f:(fun line -> String.is_substring line ~substring:text)
+  in
+  assert (contains first "logic/Y");
+  assert (Option.is_some marker);
+  assert (phys_equal first (fst (diagram_body ~width:80 ~row t)));
+  let equal_detail = { detail with text = String.concat [ detail.text; "" ] } in
+  let republished = { t with detail = Some equal_detail } in
+  let reused, reused_marker = diagram_body ~width:80 ~row republished in
+  assert (phys_equal first reused && Option.equal Int.equal marker reused_marker);
+  assert (
+    Option.equal phys_equal
+      (Option.value_exn !(t.timing_diagram_cache)).detail
+      (Some equal_detail));
+  (* A revised provider payload can retain the same row id and source digest. *)
+  let changed_detail = { detail with text = "Retained legacy path summary" } in
+  let changed = { t with detail = Some changed_detail } in
+  let fallback, marker = diagram_body ~width:80 ~row changed in
+  assert (Option.is_none marker);
+  assert (not (phys_equal first fallback));
+  assert (contains fallback "Path stages unavailable");
+  let narrow, marker = diagram_body ~width:16 ~row changed in
+  assert (Option.is_none marker);
+  assert (not (phys_equal fallback narrow));
+  assert (
+    Array.for_all narrow ~f:(fun line ->
+      Bonsai_term.View.width (Bonsai_term.View.text line) <= 16));
+  let row = { row with fields = [ "startpoint", "other"; "endpoint", "capture" ] } in
+  let updated, marker = diagram_body ~width:16 ~row changed in
+  assert (Option.is_none marker);
+  assert (not (phys_equal narrow updated));
+  assert (contains updated "other");
+  assert (phys_equal updated (fst (diagram_body ~width:16 ~row changed)))
+;;
+
+let%test_unit "jump to largest increment retains selected path and handles viewport bounds" =
+  let run = Asic_snapshot_fixture.run_a in
+  let row = Timing_path_diagram.test_row in
+  let index : Asic_inspection.Index.t =
+    { run
+    ; domain = "timing"
+    ; stage = "signoff"
+    ; source_digest = "source-digest"
+    ; execution_file = "/execution.json"
+    ; execution_sha256 = "execution-sha"
+    ; rows = [ row ]
+    ; diagnostics = []
+    ; truncated = false
+    ; cached_unverified = false
+    ; analysis = None
+    ; times = Evidence_time.Index.empty
+    }
+  in
+  let detail : Asic_inspection.Detail.t =
+    { run
+    ; domain = "timing"
+    ; stage = "signoff"
+    ; source_digest = index.source_digest
+    ; row_id = row.id
+    ; text = Timing_path_diagram.test_text
+    ; error = None
+    }
+  in
+  let t = create ~generation:1 ~run ~stage:"signoff" in
+  let t =
+    { t with
+      index = Some index
+    ; selected = Some row.id
+    ; requested = Some (index.source_digest, row.id)
+    ; detail = Some detail
+    ; timing_diagram = true
+    }
+  in
+  List.iter [ 16; 80 ] ~f:(fun width ->
+    let prefix, body, marker = diagram_sections ~width t in
+    let target = Array.length prefix + Option.value_exn marker in
+    List.iter [ 1; 4; 8; 200 ] ~f:(fun height ->
+      let next, scroll, operation =
+        input ~pane:Detail ~scroll:0 ~width ~height t Diagram_largest_increment
+      in
+      assert (phys_equal next t && Option.is_none operation);
+      let last = Int.max 0 (Array.length prefix + Array.length body - height) in
+      assert (scroll = Int.clamp_exn (target - Int.min 2 (height / 2)) ~min:0 ~max:last);
+      assert (scroll <= target && target < scroll + height);
+      let visible = rows ~pane:Detail ~scroll ~width ~height next in
+      assert (
+        String.equal (List.nth_exn visible (target - scroll)) body.(Option.value_exn marker))));
+  let no_marker = { t with detail = Some { detail with text = "Legacy summary" } } in
+  let _, scroll, operation =
+    input ~pane:Detail ~scroll:2 ~width:80 ~height:3 no_marker Diagram_largest_increment
+  in
+  assert (scroll = 2 && Option.is_none operation);
+  let _, scroll, _ =
+    input ~pane:Paths ~scroll:0 ~width:80 ~height:3 t Diagram_largest_increment
+  in
+  assert (scroll = 0);
+  let _, scroll, _ =
+    input ~pane:Detail ~scroll:2 ~width:80 ~height:3 { t with timing_diagram = false }
+      Diagram_largest_increment
+  in
+  assert (scroll = 2)
 ;;
 
 let%test_unit "ten-row selected detail leads with provider text and retains full \
@@ -641,6 +854,32 @@ let%test_unit "ten-row selected detail leads with provider text and retains full
     }
   in
   let t = Inspection_view.reconcile t { snapshot with inspection_details = [ detail ] } in
+  let diagram, scroll, operation = input ~pane:Paths ~scroll:4 ~width:68 ~height:6 t Diagram in
+  assert (diagram.timing_diagram && scroll = 0 && Option.is_none operation);
+  assert (Option.equal String.equal diagram.selected t.selected);
+  let diagram_rows = rows ~pane:Detail ~scroll:0 ~width:68 ~height:100 diagram in
+  assert (List.exists diagram_rows ~f:(fun line -> String.is_substring line ~substring:"in/Q"));
+  assert (List.exists diagram_rows ~f:(fun line -> String.is_substring line ~substring:"Path stages unavailable"));
+  let cached_lines = (Option.value_exn !(diagram.timing_diagram_cache)).lines in
+  let page_height = 3 in
+  let diagram, scroll, operation =
+    input ~pane:Detail ~scroll:0 ~width:68 ~height:page_height diagram Page_down
+  in
+  let last = Int.max 0 (List.length diagram_rows - page_height) in
+  let expected_scroll = Int.min page_height last in
+  assert (scroll = expected_scroll && scroll > 0 && Option.is_none operation);
+  ignore (rows ~pane:Detail ~scroll ~width:68 ~height:page_height diagram : string list);
+  assert (phys_equal cached_lines (Option.value_exn !(diagram.timing_diagram_cache)).lines);
+  let _, end_scroll, _ =
+    input ~pane:Detail ~scroll:last ~width:68 ~height:page_height diagram Page_down
+  in
+  assert (end_scroll = last);
+  let returned, scroll, operation =
+    input ~pane:Detail ~scroll ~width:68 ~height:6 diagram Back
+  in
+  assert (not returned.timing_diagram && scroll = 0 && Option.is_none operation);
+  assert (Option.equal String.equal returned.selected t.selected);
+  assert (Option.equal Asic_inspection.Detail.equal returned.detail t.detail);
   let visible = rows ~pane:Detail ~scroll:0 ~width:68 ~height:10 t in
   let numbered_line = "42: ab界é" ^ String.make 120 'r' ^ " tail" in
   let report = numbered_line ^ "\n43: next cell\n\n45: last cell" in

@@ -6,6 +6,20 @@ active. Presentation and loading choices persist across client restarts.
 
 ## Display and controls
 
+In **Timing Paths**, highlight a path and press **Shift+D** to draw it in the
+**Selected Path** pane. Use **j/k** or **Page Up/Page Down** to scroll. Press
+**Esc** or **Shift+D** to return to the same row; **Enter** still opens its STA
+report. The overview shows the launch and capture endpoints and the number of
+intervening stages. Below it, **Incr** is the delay to the named pin from the
+preceding timing point; **Arrival** is the reported arrival time at that pin.
+Press **m** in the diagram to jump to the **largest increment** on the data
+path. The comparison uses the signed increments as reported, not the arrival
+times or their magnitudes. A tie selects the first occurrence in path order.
+This identifies where the most delay was added, not necessarily the cause of
+a timing violation.
+If the report is unavailable or its format isn't recognized, Silver shows the
+reported endpoints and marks the stage count unknown.
+
 - Timing measurements default to **three decimal places**, truncated toward zero:
   `0.125029 ns` displays as `0.125 ns`. Sorting, comparisons, constraints and stored
   evidence retain their original precision. Tiny negatives keep a minus sign, such
