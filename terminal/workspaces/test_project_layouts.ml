@@ -25,8 +25,11 @@ let%test_unit "both FPGA stock variants initialize with distinct responsive Fit 
     in
     assert (List.equal String.equal (names initialized) stock_tabs);
     let overview = List.hd_exn initialized.workspaces in
-    assert (Option.equal String.equal overview.preset (Some preset));
-    let definition = Presets.find preset |> Option.value_exn in
+     assert (Option.equal String.equal overview.preset (Some preset));
+     let definition = Presets.find preset |> Option.value_exn in
+     List.iter [ "fpga-stages"; "fpga-artifacts" ] ~f:(fun kind ->
+       let policy = Definition.presentation definition ~kind |> Option.value_exn in
+       assert (Option.equal Bool.equal policy.hints (Some false)));
     let kinds = List.map definition.tiles ~f:(fun tile -> tile.Common.kind) in
     let shuffled = List.rev kinds in
     assert (
@@ -42,6 +45,7 @@ let%test_unit "both FPGA stock variants initialize with distinct responsive Fit 
            ; "fpga-runs"
            ; "fpga-stages"
            ; "fpga-timing"
+           ; "fpga-clocks"
            ; "fpga-resources"
            ; "fpga-artifacts"
            ; "fpga-log"
@@ -59,7 +63,8 @@ let%test_unit "both FPGA stock variants initialize with distinct responsive Fit 
           let target = cell "fpga-target" in
           let runs = cell "fpga-runs" in
           let stages = cell "fpga-stages" in
-          let resources = cell "fpga-resources" in
+           let resources = cell "fpga-resources" in
+           assert ((cell "fpga-timing").height > (cell "fpga-log").height);
           assert (tabs.x = 0 && tabs.y = 0 && tabs.height = 1 && tabs.width = width);
           assert (target.y = 2 && target.x = 0);
           (match kind with
@@ -69,6 +74,47 @@ let%test_unit "both FPGA stock variants initialize with distinct responsive Fit 
            | Synthesis ->
              assert (runs.y = target.y && runs.x > target.x);
              assert (stages.x = resources.x && resources.y > stages.y))))
+;;
+
+let%test_unit "clock migration restores the exact earlier FPGA primary, retaining its IDs" =
+  let module Primary = Presets.Primary_fpga_overview in
+  List.iter (Lazy.force Presets.legacy_fpga_definitions) ~f:(fun old ->
+    let kind = if String.equal old.key "fpga-overview" then Presets.Image else Synthesis in
+    let stock = apply (initial ()) (Initialize_config Presets.stock_config) in
+    let primary = List.hd_exn stock.workspaces in
+    let migrated = mutate stock (Definition.restore (Definition.of_spec old) ~workspace:primary.id) in
+    let old_config = Presets.fpga_config_for kind in
+    let old_config =
+      { old_config with definitions =
+          List.map old_config.definitions ~f:(fun definition ->
+            if String.equal definition.key old.key then old else definition) }
+    in
+    let exported = Workspace_config.Resolved.encode old_config |> Or_error.ok_exn in
+    assert (Result.is_ok (Presets.decode exported));
+    let fresh_old = apply (initial ()) (Initialize_config old_config) in
+    List.iter [ migrated; fresh_old ] ~f:(fun snapshot ->
+      let primary = List.hd_exn snapshot.workspaces in
+      let plan snapshot =
+        Primary.clock_upgrade snapshot ~window:primary.window
+          ~replacement:(fun preset -> Presets.builtins preset |> Or_error.ok_exn)
+      in
+      let upgraded = mutate snapshot (plan snapshot |> Option.value_exn) in
+      assert (List.equal W.Arrangement.equal snapshot.workspaces upgraded.workspaces);
+      let old_tiles = Primary.owned snapshot primary.id in
+      let clocks = Primary.owned upgraded primary.id
+        |> List.filter ~f:(fun tile -> String.equal tile.kind "fpga-clocks") in
+      assert (List.length clocks = 1 && not (List.hd_exn clocks).hidden);
+      List.iter old_tiles ~f:(fun tile ->
+        let next = W.tile upgraded tile.id in
+        assert (String.equal next.kind tile.kind && Bool.equal next.hidden tile.hidden));
+      let reloaded = W.Snapshot.t_of_sexp (W.Snapshot.sexp_of_t upgraded) in
+      assert (Option.is_none (plan reloaded));
+      let visible = List.find_exn old_tiles ~f:(fun tile -> String.equal tile.kind "fpga-timing") in
+      let changed =
+        mutate snapshot (Resize_tile { tile = visible.id;
+                          geometry = { visible.requested_geometry with width = 73 } })
+      in
+      assert (Option.is_none (plan changed))))
 ;;
 
 let%test_unit "explicit Overview creation preserves modified three-tab desks across \
@@ -324,6 +370,66 @@ let%test_unit "repository image and IP layouts resolve and initialize but never 
     assert (List.equal String.equal (names ip) [ "IP Desk"; "Editor" ]);
     assert (List.equal String.equal (names (initialize image)) [ "Board Desk"; "Editor" ]);
     assert (Option.is_none (Presets.startup_operation ~selected:image ip)))
+;;
+
+let%test_unit "project-defined FPGA primary uses the same portable definition on restore" =
+  with_project (fun root directory ->
+    Core_unix.mkdir directory;
+    let definition = Presets.builtins "fpga-overview" |> Or_error.ok_exn in
+    let key = "project-board" in
+    let views =
+      List.map definition.template.views ~f:(fun view ->
+        if String.equal view.kind "fpga-log" then { view with hidden = true } else view)
+    in
+    let custom =
+      { definition with key; template = { definition.template with preset = None; views } }
+    in
+    let layout : Workspace_config.t =
+      { version = Workspace_config.version
+      ; id = "project-board-layout"
+      ; definitions = [ custom ]
+      ; windows =
+          [ { key = "main"; name = "Main"
+            ; workspaces = [ { key = "overview"; name = "Overview"; definition = Custom key } ]
+            } ]
+      }
+    in
+    Out_channel.write_all (Filename.concat directory "image.sexp")
+      ~data:(Workspace_config.encode layout |> Or_error.ok_exn);
+    Out_channel.write_all (Filename.concat directory "project.sexp")
+      ~data:"((version 1) (image_layout image.sexp) (image_overview project-board))";
+    let project = Project.load ~root |> Or_error.ok_exn |> Option.value_exn in
+    let resolved = Project.layout project ~kind:Image |> Option.value_exn in
+    let fresh = apply (initial ()) (Initialize_config resolved) in
+    let project_definition = Project.overview project ~kind:Image |> Option.value_exn in
+    let fresh_origin = List.hd_exn fresh.config_workspaces in
+    assert (Workspace_config.Definition.equal project_definition fresh_origin.definition);
+    assert (Option.equal String.equal (List.hd_exn fresh.workspaces).preset (Some "fpga-overview"));
+    let saved = initial () in
+    let primary = List.hd_exn saved.workspaces in
+    let restored = mutate saved (Restore_fpga_layout { workspace = primary.id; definition = project_definition }) in
+    let restored_origin = List.hd_exn restored.config_workspaces in
+    assert (W.Workspace_id.equal restored_origin.workspace primary.id);
+    assert (Workspace_config.Definition.equal fresh_origin.definition restored_origin.definition);
+    assert (not restored_origin.policy_detached);
+    let log = List.find_exn restored.tiles ~f:(fun tile -> String.equal tile.kind "fpga-log") in
+    assert log.hidden;
+    let stock = apply (initial ()) (Initialize_config Presets.stock_config) in
+    let primary = List.hd_exn stock.workspaces in
+    let primary_origin = List.hd_exn stock.config_workspaces in
+    let testing_origin = List.nth_exn stock.config_workspaces 1 in
+    let tabs (origin : W.Config_workspace.t) =
+      List.Assoc.find_exn origin.tiles "workspace-tabs" ~equal:String.equal
+    in
+    let moved_tabs = tabs testing_origin in
+    let stock = mutate stock (Move_tile { tile = moved_tabs; workspace = primary.id }) in
+    let stock = mutate stock (Reorder_tile { tile = moved_tabs; before = Some (tabs primary_origin) }) in
+    let restored =
+      mutate stock (Restore_fpga_layout { workspace = primary.id; definition = project_definition })
+    in
+    assert (W.Tile_id.equal (tabs (List.hd_exn restored.config_workspaces)) (tabs primary_origin));
+    assert (W.Config_workspace.equal (List.nth_exn restored.config_workspaces 1) testing_origin);
+    assert (W.tile restored moved_tabs).hidden)
 ;;
 
 let%test_unit "startup chooses only applicable layouts before generic and stock defaults" =

@@ -3,7 +3,8 @@
  (modules
   common
   definition
-  stock_data
+   stock_data
+   legacy_fpga_data
   custom_data
   stock
   layout
@@ -23,6 +24,14 @@
   (with-stdout-to
    %{target}
    (echo "let text = {stock|" %{read:stock.sexp} "|stock}"))))
+
+(rule
+ (target legacy_fpga_data.ml)
+ (deps legacy_fpga.sexp)
+ (action
+  (with-stdout-to
+   %{target}
+   (echo "let text = {stock|" %{read:legacy_fpga.sexp} "|stock}"))))
 
 (rule
  (target custom_data.ml)

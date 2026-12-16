@@ -49,6 +49,7 @@ let create ~application_version ~instance_id ~service =
             ; "workspace"
             ; Workspace.Mutation.close_workspaces_capability
             ; Workspace.Mutation.primary_fpga_overview_capability
+            ; Workspace.Mutation.fpga_layout_definition_capability
             ; "asic"
             ; Asic.automatic_discovery_capability
             ; Asic.cached_summary_validation_capability

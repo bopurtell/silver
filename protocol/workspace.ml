@@ -228,6 +228,7 @@ let append_default_editor ?name (s : Snapshot.t) ~window ~binding_revision =
 module Mutation = struct
   let close_workspaces_capability = "workspace-close-many"
   let primary_fpga_overview_capability = "workspace-primary-fpga-overview"
+  let fpga_layout_definition_capability = "workspace-fpga-layout-definition"
 
   type t =
     | Select_run of
@@ -332,6 +333,10 @@ module Mutation = struct
         { window : Window_id.t
         ; template : Workspace_template.t
         ; before : Workspace_id.t
+        }
+    | Restore_fpga_layout of
+        { workspace : Workspace_id.t
+        ; definition : Workspace_config.Definition.t
         }
   [@@deriving bin_io, compare, equal, sexp]
 end
@@ -900,6 +905,55 @@ let close_workspace (s : Snapshot.t) id =
   update_workspace s id ~f:(fun w -> { w with closed = true })
 ;;
 
+let restore_layout_tiles (s : Snapshot.t) id ~preset ~unavailable tiles =
+  valid_name preset;
+  require (not (List.is_empty tiles)) "Empty default layout definition";
+  List.iter tiles ~f:(fun (kind, geometry, _) ->
+    valid_name kind;
+    valid_geometry geometry);
+  ignore (workspace s id : Arrangement.t);
+  let claimed, s =
+    List.fold tiles ~init:([], s) ~f:(fun (claimed, s) (kind, geometry, hidden) ->
+      match
+        List.find s.tiles ~f:(fun t ->
+          Workspace_id.equal t.workspace id
+          && String.equal t.kind kind
+          && not (Set.mem unavailable t.id)
+          && not (List.mem claimed t.id ~equal:Tile_id.equal))
+      with
+      | Some t ->
+        ( t.id :: claimed
+        , update_tile s t.id ~f:(fun t -> { t with hidden; requested_geometry = geometry }) )
+      | None ->
+        let fresh, s = allocate s "tile" in
+        let tile_id = Tile_id.of_string fresh in
+        ( tile_id :: claimed
+        , { s with
+            tiles =
+              s.tiles
+              @ [ { Tile.id = tile_id
+                  ; workspace = id
+                  ; kind
+                  ; binding = Follow
+                  ; hidden
+                  ; requested_geometry = geometry
+                  }
+                ]
+          } ))
+  in
+  let s =
+    { s with
+      tiles =
+        List.map s.tiles ~f:(fun t ->
+          if Workspace_id.equal t.workspace id && not (List.mem claimed t.id ~equal:Tile_id.equal)
+          then { t with hidden = true }
+          else t)
+    }
+  in
+  update_workspace s id ~f:(fun w -> { w with preset = Some preset; zoomed_tile = None }),
+  List.rev claimed
+;;
+
 let rec apply_mutation (s : Snapshot.t) (mutation : Mutation.t) =
   match mutation with
   | Apply_config config -> apply_config { s with defaults_initialized = true } config
@@ -1169,59 +1223,87 @@ let rec apply_mutation (s : Snapshot.t) (mutation : Mutation.t) =
               }
             ]
       })
+  | Restore_fpga_layout { workspace = id; definition } ->
+    let preset = definition.key in
+    require
+      (List.mem [ "fpga-overview"; "fpga-ip-overview" ] preset ~equal:String.equal
+       && Workspace_config.builtin_definition definition)
+      "Expected an FPGA Overview definition";
+    (match Workspace_config.validate_definition definition with
+     | Ok () -> ()
+     | Error error -> reject Invalid_request (Error.to_string_hum error));
+    let tiles =
+      List.map definition.template.views ~f:(fun view ->
+        let g = view.geometry in
+        view.kind, { Geometry.x = g.x; y = g.y; width = g.width; height = g.height }, view.hidden)
+    in
+    (* Moving a tile does not erase its original ownership. Keep those
+       identities available to their original workspace rather than binding
+       them to two different portable definitions. *)
+    let unavailable =
+      List.concat_map s.config_workspaces ~f:(fun p ->
+        if Workspace_id.equal p.workspace id then [] else List.map p.tiles ~f:snd)
+      |> Tile_id.Set.of_list
+    in
+    let s, claimed = restore_layout_tiles s id ~preset ~unavailable tiles in
+    let reference = Workspace_config.Reference.Builtin preset in
+    let tiles = List.map2_exn definition.tiles claimed ~f:(fun keyed id -> keyed.key, id) in
+    let existing = List.find s.config_workspaces ~f:(fun p -> Workspace_id.equal p.workspace id) in
+    (match existing with
+     | Some _ ->
+       { s with config_workspaces =
+           List.map s.config_workspaces ~f:(fun p ->
+             if Workspace_id.equal p.workspace id
+             then { p with reference; definition; tiles; policy_detached = false }
+             else p) }
+     | None ->
+       let window = (workspace s id).window in
+       let unused_key used prefix =
+         let rec choose n =
+           let key = sprintf "%s-%d" prefix n in
+           if used key then choose (n + 1) else key
+         in
+         choose 1
+       in
+       let origin, s =
+         match List.find s.config_windows ~f:(fun p -> Window_id.equal p.window window) with
+         | Some p -> p, s
+         | None ->
+           let config_id =
+             unused_key
+               (fun key -> List.exists s.config_windows ~f:(fun p -> String.equal p.config_id key))
+               "fpga-layout"
+           in
+           let origin = { Config_window.config_id; window_key = "main"; window } in
+           origin, { s with config_windows = s.config_windows @ [ origin ] }
+       in
+       let workspace_key =
+         unused_key
+           (fun key -> List.exists s.config_workspaces ~f:(fun p ->
+              String.equal p.config_id origin.config_id
+              && String.equal p.window_key origin.window_key && String.equal p.workspace_key key))
+           "fpga-layout"
+       in
+       let provenance =
+         { Config_workspace.config_id = origin.config_id
+         ; window_key = origin.window_key
+         ; workspace_key
+         ; workspace = id
+         ; reference
+         ; definition
+         ; tiles
+         ; policy_detached = false
+         }
+       in
+       { s with config_workspaces = s.config_workspaces @ [ provenance ] })
   | Restore_default_layout { workspace = id; preset; tiles } ->
-    valid_name preset;
-    require (not (List.is_empty tiles)) "Empty default layout definition";
-    List.iter tiles ~f:(fun (kind, geometry) ->
-      valid_name kind;
-      valid_geometry geometry);
-    ignore (workspace s id : Arrangement.t);
-    let claimed, s =
-      List.fold tiles ~init:([], s) ~f:(fun (claimed, s) (kind, geometry) ->
-        match
-          List.find s.tiles ~f:(fun t ->
-            Workspace_id.equal t.workspace id
-            && String.equal t.kind kind
-            && not (List.mem claimed t.id ~equal:Tile_id.equal))
-        with
-        | Some t ->
-          ( t.id :: claimed
-          , update_tile s t.id ~f:(fun t ->
-              { t with hidden = false; requested_geometry = geometry }) )
-        | None ->
-          let fresh, s = allocate s "tile" in
-          let tile_id = Tile_id.of_string fresh in
-          ( tile_id :: claimed
-          , { s with
-              tiles =
-                s.tiles
-                @ [ { Tile.id = tile_id
-                    ; workspace = id
-                    ; kind
-                    ; binding = Follow
-                    ; hidden = false
-                    ; requested_geometry = geometry
-                    }
-                  ]
-            } ))
-    in
-    let s =
-      { s with
-        config_workspaces =
-          List.map s.config_workspaces ~f:(fun p ->
-            if Workspace_id.equal p.workspace id
-            then { p with policy_detached = true }
-            else p)
-      ; tiles =
-          List.map s.tiles ~f:(fun t ->
-            if Workspace_id.equal t.workspace id
-               && not (List.mem claimed t.id ~equal:Tile_id.equal)
-            then { t with hidden = true }
-            else t)
-      }
-    in
-    update_workspace s id ~f:(fun w ->
-      { w with preset = Some preset; zoomed_tile = None })
+    let tiles = List.map tiles ~f:(fun (kind, geometry) -> kind, geometry, false) in
+    let s, _ = restore_layout_tiles s id ~preset ~unavailable:Tile_id.Set.empty tiles in
+    { s with
+      config_workspaces =
+        List.map s.config_workspaces ~f:(fun p ->
+          if Workspace_id.equal p.workspace id then { p with policy_detached = true } else p)
+    }
   | Apply_preset { workspace = id; preset; tiles }
   | Reset_arrangement { workspace = id; preset; tiles } ->
     valid_name preset;

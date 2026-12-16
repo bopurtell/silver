@@ -12,6 +12,7 @@ type pane =
   | Target
   | Runs
   | Stages
+  | Clocks
   | Timing
   | Resources
   | Artifacts
@@ -22,6 +23,7 @@ let pane = function
   | "fpga-target" -> Some Target
   | "fpga-runs" -> Some Runs
   | "fpga-stages" -> Some Stages
+  | "fpga-clocks" -> Some Clocks
   | "fpga-timing" -> Some Timing
   | "fpga-resources" -> Some Resources
   | "fpga-artifacts" -> Some Artifacts
@@ -33,6 +35,7 @@ let title = function
   | Target -> "FPGA target"
   | Runs -> "FPGA runs"
   | Stages -> "FPGA stages"
+  | Clocks -> "FPGA clocks"
   | Timing -> "FPGA timing"
   | Resources -> "FPGA resources"
   | Artifacts -> "FPGA artifacts"
@@ -265,6 +268,7 @@ let columns ?(gap = 1) cells =
 ;;
 let heading text = [ span Muted text ]
 let plain_rows = List.map ~f:E.plain
+let hint_row show text = if show then [ heading text ] else []
 
 let selection_gutter selected = E.plain (if selected then "› " else "  ")
 
@@ -274,7 +278,8 @@ let list_rows ~height ~hint ?header ~selected ~key ~label choices =
       List.findi choices ~f:(fun _ row -> String.equal id (key row)))
     |> Option.map ~f:fst
   in
-  let chrome = heading hint :: (if height >= 4 then Option.to_list header else []) in
+  let hints = List.map (Option.to_list hint) ~f:heading in
+  let chrome = hints @ (if height >= 3 + List.length hints then Option.to_list header else []) in
   let length = Int.max 0 (height - List.length chrome) in
   let start = Int.max 0 (Option.value index ~default:0 - length + 1) in
   chrome
@@ -415,21 +420,66 @@ let count_value value =
   else Float.to_string value
 ;;
 
+let hierarchy_tree (hierarchy : Run.utilization list) =
+  let names = Hash_set.create (module String) in
+  let hierarchy =
+    List.filter hierarchy ~f:(fun row ->
+      if String.is_empty row.name then false
+      else
+        match Hash_set.strict_add names row.name with
+        | Ok -> true
+        | Duplicate -> false)
+  in
+  let children = Hashtbl.create (module String) in
+  (* A retained hierarchy can be partial. Attach a row to the nearest
+     reported ancestor instead of inventing utilization for missing levels. *)
+  let rec parent name =
+    match String.rsplit2 name ~on:'/' with
+    | None | Some ("", _) -> ""
+    | Some (prefix, _) -> if Hash_set.mem names prefix then prefix else parent prefix
+  in
+  List.iter (List.rev hierarchy) ~f:(fun row ->
+    Hashtbl.add_multi children ~key:(parent row.name) ~data:row);
+  let rec render prefix name =
+    let siblings = Hashtbl.find_multi children name in
+    let last = List.length siblings - 1 in
+    List.concat_mapi siblings ~f:(fun i row ->
+      let branch, continuation = if i = last then "└─ ", "   " else "├─ ", "│  " in
+      let leaf =
+        match String.rsplit2 row.name ~on:'/' with
+        | Some (_, leaf) when not (String.is_empty leaf) -> leaf
+        | _ -> row.name
+      in
+      (prefix, branch, leaf, row) :: render (prefix ^ continuation) row.name)
+  in
+  render "" ""
+;;
+
+let tree_label ~width (prefix, branch, leaf) =
+  if String.is_empty prefix || cell_width prefix + 7 <= width then prefix ^ branch ^ leaf
+  else if width >= 9 then "… " ^ branch ^ leaf
+  else if width >= 5 then branch ^ leaf
+  else leaf
+;;
+
 let resources_rows ~width ~metrics:(m : Run.metrics) (hierarchy : Run.utilization list) =
   let labels = [ "LUT"; "FF"; "BRAM"; "DSP" ] in
   let values ~lut ~ff ~bram ~dsp = List.map [ lut; ff; bram; dsp ] ~f:(measured count_value) in
   let totals =
-    "Total", values ~lut:m.lut ~ff:m.ff ~bram:m.bram ~dsp:m.dsp
+    ("", "", "Total"), values ~lut:m.lut ~ff:m.ff ~bram:m.bram ~dsp:m.dsp
   in
   let entries =
-    totals :: List.map hierarchy ~f:(fun r ->
-      r.name, values ~lut:r.lut ~ff:r.ff ~bram:r.bram ~dsp:r.dsp)
+    totals :: List.map (hierarchy_tree hierarchy) ~f:(fun (prefix, branch, leaf, r) ->
+      (prefix, branch, leaf), values ~lut:r.lut ~ff:r.ff ~bram:r.bram ~dsp:r.dsp)
   in
   let metric_widths =
     List.fold entries ~init:(List.map labels ~f:cell_width) ~f:(fun widths (_, values) ->
       List.map2_exn widths values ~f:(fun width (value, _) -> Int.max width (cell_width value)))
   in
-  let preferred_name = observed_width ~min:9 ~max:48 entries ~f:fst in
+  let preferred_name =
+    observed_width ~min:9 ~max:48 entries ~f:(fun ((prefix, branch, leaf), _) ->
+      prefix ^ branch ^ leaf)
+  in
   let room = width - List.sum (module Int) metric_widths ~f:Fn.id in
   let gap = if room >= preferred_name + (2 * List.length labels) then 2 else 1 in
   let name_width = Int.min preferred_name (room - (gap * List.length labels)) in
@@ -441,14 +491,14 @@ let resources_rows ~width ~metrics:(m : Run.metrics) (hierarchy : Run.utilizatio
            cell ~right:true width role value))
     in
     render "Hierarchy" Muted (List.map labels ~f:(fun name -> name, E.Role.Muted))
-    :: List.map entries ~f:(fun (name, values) -> render name Plain values))
+    :: List.map entries ~f:(fun (name, values) -> render (tree_label ~width:name_width name) Plain values))
   else
     (* Each metric retains its label and full value when the four columns don't fit. *)
     let value_width =
       Int.min (Int.max 0 (width - 5)) (List.fold metric_widths ~init:0 ~f:Int.max)
     in
     List.concat_map entries ~f:(fun (name, values) ->
-      E.plain (clip ~width name)
+      E.plain (clip ~width (tree_label ~width name))
       :: List.map2_exn labels values ~f:(fun label (value, role) ->
         columns [ cell 4 Muted label; cell ~right:true value_width role value ]))
 ;;
@@ -459,6 +509,101 @@ let slack = function
     else if Float.(value < 0.) then sprintf "%.5g" value, Failed
     else "0", Plain
   | _ -> missing, Muted
+;;
+
+let clocks_rows ~width (clocks : Run.clock list) =
+  let valid_period value =
+    if Float.is_finite value && Float.(value > 0.) then Some value else None
+  in
+  let columns_of_values headers ~right values =
+    List.fold values ~init:(List.map headers ~f:cell_width) ~f:(fun widths row ->
+      List.map2_exn widths row ~f:(fun width (value, _) -> Int.max width (cell_width value)))
+    |> List.map ~f:(fun width (value, role) -> cell ~right width role value)
+  in
+  let headers = [ "Period ns"; "MHz"; "WNS ns"; "WHS ns" ] in
+  let metrics =
+    List.map clocks ~f:(fun clock ->
+      let period = valid_period clock.period_ns in
+      (* Convert the constrained period from ns to MHz. *)
+      let frequency = Option.map period ~f:(fun period -> 1000. /. period) in
+      [ measured (sprintf "%.5g") period; measured (sprintf "%.5g") frequency
+      ; slack clock.wns_ns; slack clock.whs_ns ])
+  in
+  let identity =
+    [ "Kind", (fun (clock : Run.clock) -> Option.map clock.kind ~f:String.capitalize)
+    ; "Source", (fun clock -> clock.source)
+    ; "Master", (fun clock -> clock.master) ]
+    |> List.filter ~f:(fun (_, get) -> List.exists clocks ~f:(fun clock -> Option.is_some (get clock)))
+  in
+  let labeled (label, (value, role)) =
+    let prefix = label ^ " " in
+    heading (clip ~width prefix) @ [ span role (clip ~width:(width - cell_width prefix) value) ]
+  in
+  let detail_rows clock =
+    List.filter_map identity ~f:(fun (label, get) ->
+      Option.map (get clock) ~f:(fun value -> labeled (label, (value, E.Role.Plain))))
+  in
+  let header_cells headers cells =
+    List.map2_exn cells headers ~f:(fun render text -> render (text, E.Role.Muted))
+  in
+  let metric_table headers =
+    let cells = columns_of_values headers ~right:true metrics in
+    headers, cells, cell_width (E.text (columns (header_cells headers cells)))
+  in
+  let headers, metric_cells, metrics_width =
+    let _, _, full_width as full = metric_table headers in
+    if width - full_width >= 9 then full else metric_table [ "ns"; "MHz"; "WNS ns"; "WHS ns" ]
+  in
+  if List.is_empty clocks then [ heading (clip ~width "No clock evidence available.") ]
+  else if width - metrics_width < 9 then
+    List.concat_map (List.zip_exn clocks metrics) ~f:(fun (clock, values) ->
+      let labels = [ "Period"; "Freq"; "WNS"; "WHS" ] in
+      let units = [ "ns"; "MHz"; "ns"; "ns" ] in
+      let values =
+        List.map2_exn units values ~f:(fun unit (value, role) ->
+          (if String.equal value missing then value else value ^ " " ^ unit), role)
+      in
+      E.plain (clip ~width clock.name)
+      :: (List.map (List.zip_exn labels values) ~f:labeled @ detail_rows clock))
+  else (
+    let metadata =
+      List.map clocks ~f:(fun clock ->
+        List.map identity ~f:(fun (_, get) ->
+          match get clock with
+          | None -> missing, E.Role.Muted
+          | Some value -> Artifact_view.safe value, Plain))
+    in
+    let metadata_headers = List.map identity ~f:fst in
+    let metadata_cells = columns_of_values metadata_headers ~right:false metadata in
+    let metadata_width =
+      cell_width (E.text (columns (header_cells metadata_headers metadata_cells)))
+    in
+    let preferred_name =
+      observed_width ~min:8 ~max:36 clocks ~f:(fun clock -> clock.name)
+    in
+    let room = width - metrics_width - 1 in
+    let inline = not (List.is_empty metadata_headers) && room >= preferred_name + metadata_width + 1 in
+    let name_room = room - (if inline then metadata_width + 1 else 0) in
+    let name_width = Int.min preferred_name name_room in
+    let separators = List.length headers + (if inline then List.length metadata_headers else 0) in
+    let gap = if name_room - name_width >= separators then 2 else 1 in
+    let render name role values info =
+      columns ~gap
+        (cell name_width role name
+         :: (List.map2_exn metric_cells values ~f:(fun cell value -> cell value)
+             @ if inline then List.map2_exn metadata_cells info ~f:(fun cell value -> cell value)
+               else []))
+    in
+    render "Clock" Muted (List.map headers ~f:(fun label -> label, E.Role.Muted))
+      (List.map metadata_headers ~f:(fun label -> label, E.Role.Muted))
+    :: (List.map3_exn clocks metrics metadata ~f:(fun clock values info ->
+          render clock.name Plain values info)
+        (* Keep the numeric rows together when source/master need separate lines. *)
+        @ if inline then []
+          else List.concat_map clocks ~f:(fun clock ->
+            match detail_rows clock with
+            | [] -> []
+            | rows -> E.plain (clip ~width clock.name) :: rows)))
 ;;
 
 let verdict_role : Run.assessment -> E.Role.t = function
@@ -522,24 +667,53 @@ let timing_rows ~width ~timing ~drc ~(metrics : Run.metrics)
       if not paired then [ fact first; fact second ]
       else [ columns [ fact first; E.plain "  "; fact second ] ])
   in
-  let clocks =
-    let clocks =
-      List.map evidence.clocks ~f:(fun clock -> clock.name, sprintf "%.5g ns" clock.period_ns)
-    in
-    let period_width =
-      List.fold clocks ~init:0 ~f:(fun widest (_, period) -> Int.max widest (cell_width period))
-    in
-    List.map clocks ~f:(fun (name, period) ->
-      columns [ heading "Clock"; cell ~right:true period_width Plain period
-              ; E.plain (clip ~width:(width - 7 - period_width) name) ])
-  in
   let paths =
-    let values = List.map evidence.paths ~f:(fun path -> path, slack (Some path.slack_ns)) in
+    let check (path : Run.timing_path) =
+      match path.delay_type with
+      | Some Setup -> "Setup"
+      | Some Hold -> "Hold"
+      | None -> missing
+    in
+    let clock_pair ?width (path : Run.timing_path) =
+      match path.from_clock, path.to_clock with
+      | None, None -> missing
+      | Some clock, Some other when String.equal clock other -> clock
+      | from, to_ ->
+        let from = Option.value from ~default:missing in
+        let to_ = Option.value to_ ~default:missing in
+        let from, to_ =
+          match width with
+          | Some width when width >= 5 ->
+            let room = width - 3 in
+            let from_width = Int.min (cell_width from) (Int.max (room / 2) (room - cell_width to_)) in
+            clip ~width:from_width from, clip ~width:(room - from_width) to_
+          | _ -> from, to_
+        in
+        from ^ " → " ^ to_
+    in
+    let values =
+      List.map evidence.paths ~f:(fun path -> path, slack (Some path.slack_ns))
+    in
     let slack_width =
       List.fold values ~init:5 ~f:(fun width (_, (value, _)) ->
         Int.max width (cell_width value + 3))
     in
-    let endpoint_room = width - slack_width - 4 in
+    let check_width =
+      if List.exists evidence.paths ~f:(fun path -> Option.is_some path.delay_type)
+      then observed_width ~min:5 ~max:8 evidence.paths ~f:check
+      else 0
+    in
+    let room = width - slack_width - 4 - (if check_width = 0 then 0 else check_width + 1) in
+    let clock_width =
+      if List.exists evidence.paths ~f:(fun path ->
+        Option.is_some path.from_clock || Option.is_some path.to_clock)
+      then (
+        let preferred = observed_width ~min:5 ~max:32 evidence.paths ~f:(fun path -> clock_pair path) in
+        let available = room - 19 in
+        if available >= Int.min 12 preferred then Int.min available preferred else 0)
+      else 0
+    in
+    let endpoint_room = room - (if clock_width = 0 then 0 else clock_width + 1) in
     if endpoint_room >= 8 then (
       let preferred_source =
         observed_width ~min:4 ~max:36 values ~f:(fun (path, _) -> path.from)
@@ -551,34 +725,38 @@ let timing_rows ~width ~timing ~drc ~(metrics : Run.metrics)
         Int.min preferred_source (Int.max (endpoint_room / 2) (endpoint_room - preferred_dest))
       in
       let dest_width = Int.min preferred_dest (endpoint_room - source_width) in
-      let render ~slack ~role ~source ~dest ~sep ~endpoint_role =
+      let render ~slack ~role ~source ~dest ~sep ~endpoint_role ~check ~clock =
         columns
-          [ cell ~right:true slack_width role slack
-          ; cell source_width endpoint_role source
-          ; heading sep
-          ; cell dest_width endpoint_role dest
-          ]
+          ([ cell ~right:true slack_width role slack ]
+           @ (if check_width = 0 then [] else [ cell check_width endpoint_role check ])
+           @ [ cell source_width endpoint_role source; heading sep
+             ; cell dest_width endpoint_role dest ]
+           @ if clock_width = 0 then [] else [ cell clock_width endpoint_role clock ])
       in
       if List.is_empty values then []
-      else render ~slack:"Slack" ~role:Muted ~source:"From" ~dest:"To" ~sep:" " ~endpoint_role:Muted
-           :: List.map values ~f:(fun (path, (value, role)) ->
-             render ~slack:(value ^ " ns") ~role ~source:path.from ~dest:path.to_ ~sep:"→"
-               ~endpoint_role:Plain))
+      else
+        render ~slack:"Slack" ~role:Muted ~source:"From" ~dest:"To" ~sep:" " ~endpoint_role:Muted
+          ~check:"Check" ~clock:"Clock"
+        :: List.map values ~f:(fun (path, (value, role)) ->
+          render ~slack:(value ^ " ns") ~role ~source:path.from ~dest:path.to_ ~sep:"→"
+            ~endpoint_role:Plain ~check:(check path) ~clock:(clock_pair ~width:clock_width path)))
     else
       List.concat_map values ~f:(fun (path, (value, role)) ->
-        [ [ span role (value ^ " ns") ]
+        let check = if Option.is_none path.delay_type then [] else heading (" " ^ check path) in
+        [ [ span role (value ^ " ns") ] @ check
         ; heading "From " @ E.plain (clip ~width:(width - 5) path.from)
         ; heading "To   " @ E.plain (clip ~width:(width - 5) path.to_)
         ])
   in
-  verdicts @ summary @ clocks @ paths
+  verdicts @ summary @ paths
 ;;
 
 let scroll_rows scroll rows =
   List.drop rows (Int.clamp_exn scroll ~min:0 ~max:(Int.max 0 (List.length rows - 1)))
 ;;
 
-let rows ~pane ~width ~height ~scroll ~saved ~catalog ~runs ~log =
+let rows ~pane ~width ~height ~hints ~scroll ~saved ~catalog ~runs ~log =
+  let hint text = Option.some_if hints text in
   match catalog with
   | Error reason -> [ E.plain reason ]
   | Ok None -> [ heading "No FPGA target catalog for this project." ]
@@ -601,19 +779,21 @@ let rows ~pane ~width ~height ~scroll ~saved ~catalog ~runs ~log =
        let with_run f = Option.value_map run ~default:absent ~f in
        match pane with
        | Target ->
-          [ E.plain (target_title (key target))
-          ; E.plain (target.part ^ " · " ^ target.top)
-          ; E.plain ("Profile: " ^ selected.profile ^ " · Through: " ^ endpoint_title selected.through)
-          ; heading "t Target · p Profile · s Through · r Review"
-         ]
-       | Runs ->
-         if List.is_empty runs then absent
-          else run_table ~width ~height
-           ~hint:(if Option.is_none selected.pinned then "FOLLOW LATEST · p pin; j/k browse; b baseline"
-                  else "PINNED · f follow; b baseline; c compare; x continue")
-           ~selected:(Option.map run ~f:(fun r -> r.directory))
-            ~baseline:selected.baseline
-           runs
+           [ E.plain (target_title (key target))
+           ; E.plain (target.part ^ " · " ^ target.top)
+           ; E.plain ("Profile: " ^ selected.profile ^ " · Through: " ^ endpoint_title selected.through)
+           ]
+           @ hint_row hints "t Target · p Profile · s Through · r Review"
+        | Runs ->
+          if List.is_empty runs then absent
+          else
+            let status, controls =
+              if Option.is_none selected.pinned then "FOLLOW LATEST", " · p pin; j/k browse; b baseline"
+              else "PINNED", " · f follow; b baseline; c compare; x continue"
+            in
+            run_table ~width ~height ~hint:(Some (status ^ (if hints then controls else "")))
+              ~selected:(Option.map run ~f:(fun r -> r.directory))
+              ~baseline:selected.baseline runs
        | Stages ->
          (match run with
           | None when List.is_empty error && Option.is_none selected.pinned ->
@@ -625,13 +805,15 @@ let rows ~pane ~width ~height ~scroll ~saved ~catalog ~runs ~log =
                  ; duration_ms = None
                  })
              in
-             stages_table ~width ~height ~hint:"Launch plan · s choose through-stage"
+              stages_table ~width ~height ~hint:(hint "Launch plan · s choose through-stage")
                ~selected:None plan ~planning:true
            | _ ->
              with_run (fun run ->
-                stages_table ~width ~height ~hint:"Inspected run · j/k select · Enter details"
+                 stages_table ~width ~height ~hint:(hint "Inspected run · j/k select · Enter details")
                   ~selected:(Option.map (selected_stage selected run) ~f:stage_key)
-                  run.stages ~planning:false))
+                   run.stages ~planning:false))
+        | Clocks ->
+          with_run (fun run -> clocks_rows ~width run.evidence.clocks |> scroll_rows scroll)
        | Timing ->
          with_run (fun run ->
             timing_rows ~width ~timing:run.timing ~drc:run.drc ~metrics:run.metrics
@@ -644,16 +826,21 @@ let rows ~pane ~width ~height ~scroll ~saved ~catalog ~runs ~log =
        | Artifacts ->
          with_run (fun run ->
             if List.is_empty run.artifacts then [ heading "No artifacts available." ]
-            else list_rows ~height ~hint:"j/k select · Enter preview"
+             else list_rows ~height ~hint:(hint "j/k select · Enter preview")
               ~selected:(selected_artifact selected run) ~key:Fn.id ~label:E.plain run.artifacts)
        | Log ->
          with_run (fun run ->
            let log = log run in
-           let count = Int.max 0 (height - 1) in
-           let tail = Int.max 0 (List.length log - count) in
-            heading (if scroll = 0 then "FOLLOW LOG · [ / ] scroll · Enter full preview"
-                     else "SCROLLED LOG · f follow · Enter full preview")
-            :: plain_rows (List.take (List.drop log (Int.max 0 (tail - scroll))) count)))
+            let status, controls =
+              if scroll = 0 then "FOLLOW LOG", " · [ / ] scroll · Enter full preview"
+              else "SCROLLED LOG", " · f follow · Enter full preview"
+            in
+            let chrome =
+              if height = 1 then [] else [ heading (status ^ (if hints then controls else "")) ]
+            in
+            let count = Int.max 0 (height - List.length chrome) in
+            let tail = Int.max 0 (List.length log - count) in
+            chrome @ plain_rows (List.take (List.drop log (Int.max 0 (tail - scroll))) count)))
 ;;
 
 let render ~attrs ~width ~height rows =
@@ -698,7 +885,7 @@ module%test _ = struct
       let a = snapshot "/r/runabc123" Implement "fast" Active in
       let b = snapshot "/r/rundef456" Rtl "profile-with-a-long-界-suffix" (Finished Complete) in
       let rows width height selected baseline =
-        run_table ~width ~height ~hint:"Run list" ~selected:(Some selected.Run.directory)
+         run_table ~width ~height ~hint:(Some "Run list") ~selected:(Some selected.Run.directory)
           ~baseline:(Some baseline.Run.directory) [ a; b ]
       in
       List.iter [ 24; 36; 56; 100 ] ~f:(fun width ->
@@ -741,7 +928,7 @@ module%test _ = struct
         ]
       in
       let rows width height ~planning =
-        stages_table ~width ~height ~hint:"Stages"
+         stages_table ~width ~height ~hint:(Some "Stages")
           ~selected:(if planning then None else Some "synth") stages ~planning
       in
       let first = List.nth_exn (rows 34 4 ~planning:false) 2 in
@@ -756,9 +943,14 @@ module%test _ = struct
       assert (has_span (List.nth_exn plan 2) Pending "Planned");
       assert (has_span (List.nth_exn plan 2) Muted missing);
       assert (column (List.nth_exn plan 2) "Planned" = column first "Reused");
-      let narrow = rows 22 2 ~planning:false in
-      assert (List.length narrow = 2);
-      assert (has_span (List.nth_exn narrow 1) Muted "Not requested");
+       let narrow = rows 22 2 ~planning:false in
+       assert (List.length narrow = 2);
+       assert (has_span (List.nth_exn narrow 1) Muted "Not requested");
+       let without_hints = stages_table ~width:34 ~height:2 ~hint:None
+           ~selected:(Some "synth") stages ~planning:false in
+       assert (List.length without_hints = 2);
+       assert (has_span (List.hd_exn without_hints) Validated "Reused");
+       assert (has_span (List.last_exn without_hints) Muted "Not requested");
       let compact = rows 25 4 ~planning:false in
       assert (has_span (List.nth_exn compact 2) Plain "1.250s");
       assert (has_span (List.nth_exn compact 3) Muted "Excluded");
@@ -768,7 +960,7 @@ module%test _ = struct
       assert (column (List.nth_exn wide 3) "Not requested" = status_col);
       assert (column (List.nth_exn (rows 100 2 ~planning:false) 1) "Not requested" = status_col);
       let long = { (List.hd_exn stages) with duration_ms = Some 123456000. } in
-      let rows = stages_table ~width:44 ~height:4 ~hint:"Stages" ~selected:None
+       let rows = stages_table ~width:44 ~height:4 ~hint:(Some "Stages") ~selected:None
           [ long ] ~planning:false in
       assert (has_span (List.last_exn rows) Plain "123456.000s");
       assert (List.for_all rows ~f:(fun row -> cell_width (E.text row) <= 44))
@@ -777,12 +969,13 @@ module%test _ = struct
     let%test_unit "resource counts have aligned right edges and a labeled narrow fallback" =
       let metrics = { empty_metrics with lut = Some 1234567.; ff = Some 89012.; bram = Some 1.5 } in
       let hierarchy : Run.utilization list =
-        [ { name = "界top/very-long-hierarchy-name"; lut = Some 3.; ff = None
-          ; bram = Some 0.; dsp = Some 2. } ]
+         [ { name = "unreported-parent/very-long-hierarchy-name"; lut = Some 3.; ff = None
+           ; bram = Some 0.; dsp = Some 2. } ]
       in
       let wide = resources_rows ~width:37 ~metrics hierarchy in
-      let totals = List.nth_exn wide 1 and child = List.nth_exn wide 2 in
-      assert (List.length wide = 3);
+       let totals = List.nth_exn wide 1 and child = List.nth_exn wide 2 in
+       assert (List.length wide = 3);
+       assert (String.is_prefix (E.text child) ~prefix:"└─ very-long");
       assert (column totals "1234567" + 7 = column child "3" + 1);
       assert (column totals "89012" + 5 = column child missing + 1);
       assert (has_span totals Plain "1.5");
@@ -806,14 +999,60 @@ module%test _ = struct
       assert (List.length narrow = 10);
       assert (String.equal (E.text (List.nth_exn narrow 1)) "LUT  1234567");
       assert (has_span (List.nth_exn narrow 7) Muted missing);
-      assert (List.length (scroll_rows Int.max_value narrow) = 1)
-    ;;
+       assert (List.length (scroll_rows Int.max_value narrow) = 1)
+     ;;
+
+     let%test_unit "resource tree connects reported ancestors and self rows in sibling order" =
+       let row name : Run.utilization = { name; lut = None; ff = None; bram = None; dsp = None } in
+       let hierarchy =
+         List.map
+           [ "top/中block/fifo"; "top/(top)"; "other/missing/orphan"; "top"; "top/中block"
+           ; "top/missing/control" ]
+           ~f:row
+       in
+       let rows = resources_rows ~width:64 ~metrics:empty_metrics hierarchy in
+       let labels = [ "└─ top"; "   ├─ (top)"; "   ├─ 中block"; "   │  └─ fifo"; "   └─ control" ] in
+       let tree = List.drop rows 2 in
+       assert (String.is_prefix (E.text (List.hd_exn tree)) ~prefix:"├─ orphan");
+       List.iter2_exn labels (List.tl_exn tree) ~f:(fun prefix row ->
+         assert (String.is_prefix (E.text row) ~prefix);
+         let edge = column row missing in
+         assert (edge = column (List.hd_exn tree) missing))
+     ;;
+
+     let%test_unit "clock values preserve roles, timing units, and incomplete evidence" =
+       let clocks : Run.clock list =
+         [ { name = "input"; period_ns = 8.; kind = Some "primary"; source = Some "clk_in"
+           ; master = None; wns_ns = Some 1.5; whs_ns = Some 0.16 }
+         ; { name = "derived"; period_ns = 4.; kind = Some "generated"; source = Some "pll/CLKOUT"
+           ; master = Some "input"; wns_ns = Some (-0.25); whs_ns = Some 0. }
+         ; { name = "old"; period_ns = 20.; kind = None; source = None; master = None
+           ; wns_ns = None; whs_ns = None }
+         ]
+       in
+       let wide = clocks_rows ~width:90 clocks in
+       let first = List.nth_exn wide 1 and second = List.nth_exn wide 2 in
+       assert (has_span first Passed "+1.5" && has_span first Passed "+0.16");
+       assert (has_span second Failed "-0.25" && has_span second Plain "0");
+       assert (has_span second Plain "Generated" && has_span second Plain "input");
+       assert (column first "+1.5" + 4 = column second "-0.25" + 5);
+       let compact = clocks_rows ~width:45 clocks in
+       assert (has_span (List.nth_exn compact 3) Muted missing);
+       assert (List.exists compact ~f:(fun row -> String.equal (E.text row) "Source pll/CLKOUT"));
+       let narrow = clocks_rows ~width:16 clocks in
+       assert (List.exists narrow ~f:(fun row -> String.equal (E.text row) "Freq 250 MHz"));
+       assert (List.exists narrow ~f:(fun row -> has_span row Failed "-0.25 ns"));
+       List.iter [ 0; 7; 16; 32; 45; 90 ] ~f:(fun width ->
+         assert (List.for_all (clocks_rows ~width clocks) ~f:(fun row -> cell_width (E.text row) <= width)))
+     ;;
 
     let%test_unit "timing roles, signs, path columns, and narrow endpoints" =
       let metrics =
         { empty_metrics with wns_ns = Some 6.059; tns_ns = Some (-13.25); whs_ns = Some (-0.) }
       in
-      let path from to_ slack_ns : Run.timing_path = { from; to_; slack_ns; delay_type = None } in
+       let path from to_ slack_ns : Run.timing_path =
+         { from; to_; slack_ns; delay_type = None; from_clock = None; to_clock = None }
+       in
       let evidence : Run.evidence =
         { clocks = []
         ; paths = [ path "top/long-source界/much-longer/q" "dst/d" 0.075
@@ -852,7 +1091,25 @@ module%test _ = struct
         |> scroll_rows 5
       in
       let first = List.hd_exn mac and second = List.last_exn mac in
-      assert (String.is_substring (E.text first) ~substring:"sys_rst_reg/C → cnt_1_reg[24]/R");
-      assert (column first "→" = column second "→")
-    ;;
+       assert (String.is_substring (E.text first) ~substring:"sys_rst_reg/C → cnt_1_reg[24]/R");
+       assert (column first "→" = column second "→");
+       let evidence =
+         { evidence with paths =
+             [ { (path "src/q" "dst/d" 1.25) with
+                 delay_type = Some Setup; from_clock = Some "primary"; to_clock = Some "primary" }
+             ; { (path "dst/q" "src/d" (-0.25)) with
+                 delay_type = Some Hold; from_clock = Some "derived"; to_clock = Some "primary" }
+             ]
+         }
+       in
+       let paths width = timing_rows ~width ~timing:Passed ~drc:Passed ~metrics ~evidence in
+       let wide = paths 85 in
+       let setup = List.nth_exn wide 5 and hold = List.last_exn wide in
+       assert (has_span setup Plain "primary" && has_span setup Plain "Setup");
+       assert (has_span hold Plain "derived → primary" && has_span hold Plain "Hold");
+       assert (has_span hold Failed "-0.25 ns");
+       let narrow = paths 24 in
+       assert (List.exists narrow ~f:(fun row -> String.is_substring (E.text row) ~substring:"-0.25 ns Hold"));
+       assert (List.exists narrow ~f:(fun row -> String.equal (E.text row) "To   src/d"))
+     ;;
 end

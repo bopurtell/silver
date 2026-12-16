@@ -486,7 +486,15 @@ let () =
   write dir "design.v" "// fixture RTL";
   write dir checkpoint "fixture checkpoint";
   progress dir rows;
-  write dir "evidence.json" {|{"clocks":[{"name":"test_clock","period_ns":8.0}]}|};
+   let evidence =
+     match parent with
+     | None ->
+       {|{"clocks":[{"name":"test_clock","period_ns":8.0,"kind":"generated",
+                     "source":"u_clk/O","master":"base_clock","wns_ns":-1,"whs_ns":0.25}],
+          "paths":[{"from":"Q","to":"D","slack_ns":-1,"from_clock":"base_clock","to_clock":"test_clock"}]}|}
+     | Some _ -> {|{"clocks":[{"name":"test_clock","period_ns":8.0}]}|}
+   in
+   write dir "evidence.json" evidence;
   write dir "result.json" (Printf.sprintf
     {|{"schema_version":1,"kind":"image","id":"demo","stage":"%s","part":"xc7a100t","top":"top",
        "profile":"fast","artifacts":["design.v","%s"],"tool_version":"Fixture",
@@ -563,9 +571,20 @@ let () =
         let%bind _ = wait_for_terminal_snapshot rpc instance_id parent_job in
         let%bind inspected = read (Inspect parent_directory) in
         (match ok inspected with
-         | Run run when run.validated && List.length run.evidence.clocks = 1 -> ()
-         | Run run ->
-           raise_s [%message "FPGA run completion lost evidence" (run : V1.Fpga_run.snapshot)]
+          | Run run ->
+            require run.validated "FPGA run did not validate";
+            (match run.evidence.clocks, run.evidence.paths with
+             | [ clock ], [ path ] ->
+               require
+                 ( V1.Fpga_run.equal_clock clock
+                     { name = "test_clock"; period_ns = 8.; kind = Some "generated"
+                     ; source = Some "u_clk/O"; master = Some "base_clock"
+                     ; wns_ns = Some (-1.); whs_ns = Some 0.25 }
+                   && Option.equal String.equal path.from_clock (Some "base_clock")
+                   && Option.equal String.equal path.to_clock (Some "test_clock") )
+                 "FPGA native HTTP response lost clock evidence"
+             | _ ->
+               raise_s [%message "FPGA run completion lost evidence" (run : V1.Fpga_run.snapshot)])
          | _ -> failwith "unexpected FPGA inspect payload");
         let%bind child = submit "continue" Implement (Some "fast") (Some parent_directory) in
         let%bind _ = wait_for_terminal_snapshot rpc instance_id (ok child).job.id in
@@ -577,9 +596,15 @@ let () =
             child.directory
           | _ -> failwith "FPGA child did not complete with lineage"
         in
-        let%bind compared = read (Compare { baseline = parent_directory; candidate = child_directory }) in
-        require
-          (match ok compared with Compared comparison -> Option.equal Float.equal comparison.delta.wns_ns (Some 3.) | _ -> false)
+         let%bind compared = read (Compare { baseline = parent_directory; candidate = child_directory }) in
+         require
+           (match ok compared with
+            | Compared comparison ->
+              Option.equal Float.equal comparison.delta.wns_ns (Some 3.)
+              && (match comparison.candidate.evidence.clocks with
+                  | [ { kind = None; source = None; master = None; wns_ns = None; whs_ns = None; _ } ] -> true
+                  | _ -> false)
+            | _ -> false)
           "FPGA comparison did not return a matching timing delta";
         let%bind text = read (Preview { directory = parent_directory; artifact = Some "design.v" }) in
         require (match ok text with Text { contents; truncated = false } -> String.equal contents "// fixture RTL"
@@ -670,6 +695,7 @@ let run ~build_jobs ~simulation_fixture () =
             ; "workspace"
              ; Workspace.Mutation.close_workspaces_capability
              ; Workspace.Mutation.primary_fpga_overview_capability
+             ; Workspace.Mutation.fpga_layout_definition_capability
            ; "asic"
             ; Asic.automatic_discovery_capability
             ; Asic.cached_summary_validation_capability

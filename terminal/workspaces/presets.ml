@@ -36,6 +36,10 @@ let fpga_config_for kind =
 
 let fpga_config = fpga_config_for Image
 
+let legacy_fpga_definitions =
+  lazy ([%of_sexp: Workspace_config.Definition.t list] (Sexp.of_string Legacy_fpga_data.text))
+;;
+
 let initialized_stock =
   lazy
     (let initial = Workspace.initial ~session_id:(Workspace.Session_id.of_string "stock") in
@@ -84,7 +88,10 @@ let decode text =
         if Workspace_config.builtin_definition d
         then (
           let%bind stock = builtins d.key in
-          if Workspace_config.Definition.equal stock d then Ok () else Error original)
+           if Workspace_config.Definition.equal stock d
+              || List.exists (Lazy.force legacy_fpga_definitions) ~f:(Workspace_config.Definition.equal d)
+           then Ok ()
+           else Error original)
         else Ok ())
     in
     let config =
@@ -117,6 +124,7 @@ module Project : sig
   val load : root:string -> t option Or_error.t
   val default_target : t -> target option
   val layout : t -> kind:fpga_kind -> Workspace_config.Resolved.t option
+  val overview : t -> kind:fpga_kind -> Workspace_config.Definition.t option
 
   val startup_layout
     :  explicit:Workspace_config.Resolved.t option
@@ -135,8 +143,10 @@ end = struct
   type manifest =
     { version : int
     ; default_target : target option [@sexp.option]
-    ; image_layout : string option [@sexp.option]
-    ; ip_layout : string option [@sexp.option]
+     ; image_layout : string option [@sexp.option]
+     ; ip_layout : string option [@sexp.option]
+     ; image_overview : string option [@sexp.option]
+     ; ip_overview : string option [@sexp.option]
     ; chip_layout : string option [@sexp.option]
     ; default_layout : string option [@sexp.option]
     }
@@ -144,8 +154,10 @@ end = struct
 
   type t =
     { default_target : target option
-    ; image : Workspace_config.Resolved.t option
-    ; ip : Workspace_config.Resolved.t option
+     ; image : Workspace_config.Resolved.t option
+     ; ip : Workspace_config.Resolved.t option
+     ; image_overview : Workspace_config.Definition.t option
+     ; ip_overview : Workspace_config.Definition.t option
     ; chip : Workspace_config.Resolved.t option
     ; default : Workspace_config.Resolved.t option
     }
@@ -162,6 +174,12 @@ end = struct
     match kind with
     | Image -> t.image
     | Synthesis -> t.ip
+  ;;
+
+  let overview t ~kind =
+    match kind with
+    | Image -> t.image_overview
+    | Synthesis -> t.ip_overview
   ;;
 
   let startup_layout ~explicit ~project ~context =
@@ -227,6 +245,45 @@ end = struct
       Or_error.tag result ~tag:path
   ;;
 
+  (* A repository can opt a custom primary instance into the FPGA Overview
+     identity. Author it as an ordinary Custom definition; only this explicit
+     project declaration selects the built-in navigation and restore behavior. *)
+  let name_overview kind (layout : Workspace_config.Resolved.t option) key =
+    let open Or_error.Let_syntax in
+    match key with
+    | None -> Ok (layout, None)
+    | Some key ->
+      let invalid () = Or_error.errorf "Expected custom primary Overview definition %S" key in
+      (match layout with
+       | Some
+           ({ windows = ({ key = "main"; workspaces = primary :: tabs; _ } as window) :: other_windows
+            ; _
+            } as config)
+         when String.equal primary.name "Overview"
+              && Workspace_config.Reference.equal primary.definition (Custom key) ->
+         let preset = fpga_preset kind in
+         let%bind definition =
+           match List.find config.definitions ~f:(fun d -> String.equal d.key key) with
+           | Some d -> Ok d
+           | None -> invalid ()
+         in
+         let definition =
+            { definition with
+              key = preset
+            ; template = { definition.template with preset = Some preset }
+            }
+         in
+         if List.exists config.definitions ~f:(fun d -> String.equal d.key preset)
+         then Or_error.errorf "Project Overview conflicts with a separate %S definition" preset
+         else (
+           let primary = { primary with definition = Builtin preset } in
+           let windows = { window with workspaces = primary :: tabs } :: other_windows in
+           let config = { config with windows; definitions = definition :: config.definitions } in
+           let%map () = Workspace_config.Resolved.validate config in
+           Some config, Some definition)
+       | _ -> invalid ())
+  ;;
+
   let load ~root =
     let open Or_error.Let_syntax in
     let%bind root =
@@ -243,10 +300,20 @@ end = struct
       | Some text ->
         let%bind manifest = decode_manifest text in
         let%bind image = load_layout ~directory manifest.image_layout in
+        let%bind image, image_overview = name_overview Image image manifest.image_overview in
         let%bind ip = load_layout ~directory manifest.ip_layout in
+        let%bind ip, ip_overview = name_overview Synthesis ip manifest.ip_overview in
         let%bind chip = load_layout ~directory manifest.chip_layout in
         let%map default = load_layout ~directory manifest.default_layout in
-        Some { default_target = manifest.default_target; image; ip; chip; default }
+        Some
+          { default_target = manifest.default_target
+          ; image
+          ; ip
+          ; image_overview
+          ; ip_overview
+          ; chip
+          ; default
+          }
     in
     Or_error.tag result ~tag:path
   ;;
@@ -308,6 +375,11 @@ module Primary_fpga_overview = struct
     Definition.restore (Definition.of_spec (Stock.find preset)) ~workspace:id
   ;;
 
+  let stock_fpga_definitions =
+    lazy (List.map [ Image; Synthesis ] ~f:(fun kind -> Stock.find (fpga_preset kind))
+          @ Lazy.force legacy_fpga_definitions)
+  ;;
+
   (* Replay the stock operations that produced these desks. Compare the exact live tile
      sequence, bindings, visibility and geometry, including tiles kept hidden by Restore.
      In particular, a WS5 showing ASIC after a mistaken Restore still has its FPGA tiles. *)
@@ -324,12 +396,12 @@ module Primary_fpga_overview = struct
          List.concat_map [ snapshot; legacy ] ~f:(fun source ->
            let id = (List.hd_exn source.workspaces).id in
            (source, id)
-           :: List.map [ Image; Synthesis ] ~f:(fun kind ->
-             apply_fixture source (restore_spec (fpga_preset kind) id), id))
+            :: List.map (Lazy.force stock_fpga_definitions) ~f:(fun definition ->
+              apply_fixture source (Definition.restore (Definition.of_spec definition) ~workspace:id), id))
        in
        let duplicate_shapes =
-         List.concat_map [ Image; Synthesis ] ~f:(fun kind ->
-           let template = (Stock.find (fpga_preset kind)).template in
+          List.concat_map (Lazy.force stock_fpga_definitions) ~f:(fun definition ->
+            let template = definition.template in
            let added =
              apply_fixture snapshot (Instantiate_template { window = primary.window; template })
            in
@@ -357,6 +429,40 @@ module Primary_fpga_overview = struct
       && Option.equal String.equal waveforms.preset (Some "waveforms")
       && Workspace_id.equal editor.id Editor.workspace_id
     | _ -> false
+  ;;
+
+  let clock_upgrade snapshot ~window ~replacement =
+    let no_clocks (s, id) =
+      not (List.exists (owned s id) ~f:(fun tile -> String.equal tile.kind "fpga-clocks"))
+    in
+    match in_window snapshot window with
+    | w :: _ when String.equal w.name "Overview" && fpga_preset_id w.preset ->
+      let preset = Option.value_exn w.preset in
+      let legacy = List.find_exn (Lazy.force legacy_fpga_definitions) ~f:(fun d ->
+        String.equal d.key preset)
+      in
+      let unchanged =
+        match origin snapshot w.id with
+        | Some p when not p.policy_detached ->
+          Workspace_config.Reference.equal p.reference (Builtin preset)
+          && Workspace_config.Definition.equal p.definition legacy
+          && List.equal Tile_id.equal (List.map p.tiles ~f:snd)
+               (List.map (owned snapshot w.id) ~f:(fun tile -> tile.id))
+          && (let expected =
+                apply_fixture (Lazy.force initialized_stock)
+                  (Instantiate_template { window = (List.hd_exn (Lazy.force initialized_stock).windows).id
+                                        ; template = legacy.template })
+              in
+              matches_shape snapshot w (expected, (List.last_exn expected.workspaces).id))
+        | Some _ when not (primary_asic snapshot w) -> false
+        | Some _ | None ->
+          let primary, standalone = Lazy.force stock_shapes in
+          List.exists (primary @ standalone) ~f:(fun shape ->
+            no_clocks shape && matches_shape snapshot w shape)
+      in
+      Option.some_if unchanged
+        (Mutation.Restore_fpga_layout { workspace = w.id; definition = replacement preset })
+    | _ -> None
   ;;
 
   let upgrade ?restore ?before ?retire ?(close = []) workspace =

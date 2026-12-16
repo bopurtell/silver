@@ -210,11 +210,22 @@ module Fpga_run = struct
     }
   [@@deriving bin_io, compare, equal, sexp]
 
-  type clock = { name : string; period_ns : float } [@@deriving bin_io, compare, equal, sexp]
+  type clock =
+    { name : string
+    ; period_ns : float
+    ; kind : string option [@sexp.option]
+    ; source : string option [@sexp.option]
+    ; master : string option [@sexp.option]
+    ; wns_ns : float option [@sexp.option]
+    ; whs_ns : float option [@sexp.option]
+    }
+  [@@deriving bin_io, compare, equal, sexp]
   type delay_type = Setup | Hold [@@deriving bin_io, compare, equal, sexp]
   type timing_path =
     { from : string; to_ : string; slack_ns : float
     ; delay_type : delay_type option [@sexp.option]
+    ; from_clock : string option [@sexp.option]
+    ; to_clock : string option [@sexp.option]
     }
   [@@deriving bin_io, compare, equal, sexp]
   type utilization =

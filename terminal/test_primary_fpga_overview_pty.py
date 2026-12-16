@@ -8,6 +8,7 @@ from test_fpga_pty import equipment, quit_cleanly, send, setup
 
 
 RESTORE_OVERVIEW = "Restore default layout: Overview (hide extras)"
+FOOTER_HINT = "Space c c commands"
 
 
 def seed(base, silver, *, personalized=False, mixed=False):
@@ -44,7 +45,14 @@ def exercise(base, silver):
     root, start = seed(base / "swapped", silver)
     with start() as term:
         term.capture("upgraded", ["[1 Overview]", "2 Testing", "3 Waveforms", "4 Editor",
-                                  "FPGA target"], absent=["5 FPGA Overview"])
+                                  "FPGA target"], absent=["5 FPGA Overview", FOOTER_HINT])
+        send(term, b" ch")
+        screen = term.capture("fpga-footer-enabled", [FOOTER_HINT],
+                              absent=["Main window control hints shown"])
+        assert FOOTER_HINT in screen.splitlines()[-1]
+        send(term, b" ch")
+        term.capture("fpga-footer-disabled", ["[1 Overview]"],
+                     absent=[FOOTER_HINT, "Main window control hints hidden"])
         term.palette("Reopen workspace: FPGA Overview")
         term.capture("reopened-old-copy", ["[5 FPGA Overview]", "planned-run"])
         term.palette("ov")
@@ -76,6 +84,8 @@ def exercise(base, silver):
         term.capture("mixed-layout-survives", ["5 FPGA Overview"])
         term.palette("Switch to FPGA Overview")
         term.capture("mixed-asic-layout-survives", ["[5 FPGA Overview]", "planned-run"])
+        send(term, b" ch")
+        term.capture("asic-footer-toggle-notice", ["Main window control hints hidden; Space c h restores"])
     assert not (root / "_build/silver-fpga").exists()
 
 

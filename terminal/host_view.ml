@@ -3587,13 +3587,11 @@ let show_footer_hints host =
 let footer_row host =
   host.H.paste
   || host.editing_filter
-  || (host.chrome && (host.main_hints || not (String.is_empty host.notice)))
+   || (host.chrome && (H.main_footer_hints host || not (String.is_empty host.notice)))
 ;;
 
 let fpga_overview (workspace : W.Arrangement.t) =
-  match workspace.preset with
-  | Some ("fpga-overview" | "fpga-ip-overview") -> true
-  | _ -> false
+  P.Presets.Primary_fpga_overview.fpga_preset_id workspace.preset
 ;;
 
 let layout_with_header host ({ Dimensions.width; height } : Dimensions.t) ~header_rows =
@@ -4191,7 +4189,7 @@ let inspector_breadcrumb host ~width rows =
   match rows with
   | heading :: rest
     when host.H.chrome
-         && host.main_hints
+         && H.main_footer_hints host
          && show_footer_hints host
          && String.is_empty host.notice -> with_breadcrumb host ~width heading :: rest
   | _ -> rows
@@ -4812,7 +4810,7 @@ let render_workspace
     else if not host.chrome
     then []
     else if String.is_empty host.notice
-            && ((not host.main_hints) || ((not compact) && not (show_footer_hints host)))
+            && ((not (H.main_footer_hints host)) || ((not compact) && not (show_footer_hints host)))
     then []
     else
       [ lines
@@ -6663,7 +6661,7 @@ let%test_unit "FPGA Image, IP and restored Overview share the ASIC top strip and
         (workspace_tab_at host data hit ~width:body.width ~height:body.height ~column ~row)
         (Option.map (H.workspace_at_index host 1) ~f:(fun workspace -> workspace.id)));
     let available, _, _ = tile_layout host dimensions in
-    assert (available = dimensions.height - 1)
+    assert (available = dimensions.height - Bool.to_int (not (H.fpga_hints_scope host)))
   in
   let normal = { Dimensions.width = 80; height = 40 } in
   check_strip stock normal;
@@ -6685,7 +6683,7 @@ let%test_unit "FPGA Image, IP and restored Overview share the ASIC top strip and
       let target = find "fpga-target" host in
       let host = { host with focus = Some target.id } in
       let short = { normal with height = 12 } in
-      List.iter [ normal; { normal with width = 58 }; { normal with height = 22 }; short ]
+       List.iter [ normal; { normal with width = 58 }; { normal with height = 22 }; short; { normal with height = 8 } ]
         ~f:(fun dimensions ->
           check_strip host dimensions;
           let render_pane (tile : W.Tile.t) ~width:_ ~height:_ =
@@ -6709,7 +6707,7 @@ let%test_unit "FPGA Image, IP and restored Overview share the ASIC top strip and
         [%test_eq: string] top (workspace.name ^ " | hardcaml_networking | connected");
         assert (Option.is_none (pointer_hit host dimensions ~x:1 ~y:0))
       in
-      check_banner host { normal with height = 8 };
+       check_banner host { normal with height = 7 };
       let registry = Option.value_exn host.registry in
       let workspace = H.active host |> Option.value_exn in
       let zoomed = mutate registry (Set_zoom { workspace = workspace.id; tile = Some target.id }) in
@@ -9619,6 +9617,21 @@ let%test_unit "main-window and palette hints hide independently and reclaim rows
         (String.is_substring
            (plain_text (render host data dimensions))
            ~substring:"Space c c commands")))
+;;
+
+let%test_unit "FPGA footer hides control hints until opted in but keeps notices" =
+  let definition = P.Presets.find "fpga-overview" |> Option.value_exn in
+  let host, data, _ = refinement_fixture definition in
+  let host = { host with notice = ""; main_hints = true } in
+  let dimensions = { Dimensions.width = 120; height = 40 } in
+  let hint = "Space c c commands" in
+  let screen host = plain_text (render host data dimensions) in
+  assert (not (String.is_substring (screen host) ~substring:hint));
+  assert (String.is_substring (screen { host with fpga_main_hints = true }) ~substring:hint);
+  let notice = "FPGA action failed: fixture reason" in
+  assert (String.is_substring (screen { host with notice }) ~substring:notice);
+  assert (not (footer_row host));
+  assert (footer_row { host with notice })
 ;;
 
 let%test_unit "every hint area is restorable by keyboard while all are hidden" =

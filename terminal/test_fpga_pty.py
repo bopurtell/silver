@@ -73,7 +73,24 @@ let run kind id stage args =
   in
   write checkpoint "FPGA_CHECKPOINT_MARKER";
   write "evidence.json"
-    {|{"clocks":[{"name":"board-clock","period_ns":8}],"paths":[{"from":"src/q","to":"dst/d","slack_ns":1.25}],"hierarchy":[{"name":"ethernet_i","lut":23,"ff":40}]}|};
+    (if legacy then
+       {|{"clocks":[{"name":"old-clock","period_ns":10}],
+          "paths":[{"from":"src/q","to":"dst/d","slack_ns":1.25,"delay_type":"max"}]}|}
+     else
+       {|{"clocks":[
+        {"name":"board-clock","period_ns":8,"kind":"primary","source":"clk_in","wns_ns":1.5,"whs_ns":0.16},
+        {"name":"fast-clock","period_ns":4,"kind":"generated","source":"pll/CLKOUT","master":"board-clock","wns_ns":-0.25,"whs_ns":0.05},
+        {"name":"legacy-clock","period_ns":20}],
+       "paths":[
+        {"from":"src/q","to":"dst/d","slack_ns":1.25,"delay_type":"max","from_clock":"board-clock","to_clock":"board-clock"},
+        {"from":"pll/q","to":"fifo/d","slack_ns":-0.5,"delay_type":"min","from_clock":"fast-clock","to_clock":"board-clock"}],
+       "hierarchy":[
+        {"name":"ethernet_i/lane/fifo","lut":7,"ff":11},
+        {"name":"ethernet_i","lut":23,"ff":40},
+        {"name":"ethernet_i/(ethernet_i)","lut":4,"ff":5},
+        {"name":"ethernet_i/lane","lut":12,"ff":16},
+        {"name":"ethernet_i/control","lut":7,"ff":19},
+        {"name":"absent_parent/orphan","lut":0,"ff":0}]}|});
   let metadata =
     if legacy then (assert (flag args "--profile" = None && parent = None); "")
     else Printf.sprintf
@@ -155,8 +172,8 @@ def setup(base, silver):
     launcher.symlink_to(silver)
     session = SimpleNamespace(env=env, evidence=base)
 
-    def start(*args):
-        return closing(Terminal(session, argv=[launcher, *args], cwd=root, width=166, height=45))
+    def start(*args, width=166, height=45):
+        return closing(Terminal(session, argv=[launcher, *args], cwd=root, width=width, height=height))
 
     return root, start
 
@@ -203,7 +220,9 @@ def quit_cleanly(term):
 
 
 def run_row(endpoint, profile, status):
-    return re.compile(rf"\b{endpoint} +{profile} +{status}\b")
+    endpoints = {"Implementation": r"(?:Implementation|Impl)",
+                 "Synthesis": r"(?:Synthesis|Synth)"}
+    return re.compile(rf"\b{endpoints.get(endpoint, endpoint)} +{profile} +{status}\b")
 
 
 def stage_row(stage, status):
@@ -340,8 +359,10 @@ def legacy_provider(base, silver):
                 break
             send(term, b"\x1b")
         term.capture("legacy-retained", [run_row("RTL", "default", "Complete"),
-                                         stage_row("Generate RTL", "Complete"), resource_total(23)],
-                     absent=["Manage This Project"])
+                                         stage_row("Generate RTL", "Complete"), resource_total(23),
+                                         re.compile(r"old-clock +10 +100 +— +—"),
+                                         re.compile(r"\+1\.25 ns +Setup +src/q +→ +dst/d")],
+                     absent=["Manage This Project", re.compile(r"\bTo +Clock\b")])
     result_path, = (root / "_build/silver-fpga").glob("run*/output/result.json")
     assert "profile" not in json.loads(result_path.read_text())
     assert not result_path.with_name("progress.json").exists()
@@ -351,7 +372,8 @@ def exercise(base, silver):
     root, start = setup(base, silver)
     output = root / "_build/silver-fpga"
     with start() as term:
-        term.capture("fresh", ["[1 Overview]", "Image · design", "FPGA stages", "FPGA console"])
+        term.capture("fresh", ["[1 Overview]", "Image · design", "FPGA stages",
+                               "FPGA clocks", "FPGA console"], absent=["s choose through-stage"])
         assert not output.exists(), "opening the workbench started a run"
         focus(term, "FPGA target")
         pick(term, b"p", "Profile: Fast")
@@ -375,22 +397,47 @@ def exercise(base, silver):
                      absent=["Through: Implementation", "Through: Bitstream"])
         send(term, b"\x1b")
         launch(term, "IP / OOC · design · RTL")
-        term.capture("ip-done", [run_row("RTL", "default", "Complete"),
-                                 "FPGA_CONSOLE_MARKER synthesis rtl"])
+        term.capture("ip-done", [run_row("RTL", "default", "Complete")])
+        focus(term, "FPGA console")
+        send(term, b"\r")
+        term.capture("ip-console-preview", ["FPGA EVIDENCE", "FPGA_CONSOLE_MARKER synthesis rtl"])
+        send(term, b"\x1b")
         select_target(term, "Image")
         term.capture("image-restored", ["Profile: fast · Through: Synthesis"],
                      absent=["FPGA_CONSOLE_MARKER synthesis"])
         launch(term, "Image · design · Synthesis")
-        term.capture("running", [stage_row("Synthesis", "Running"), "FPGA_CONSOLE_MARKER image synth"])
-        term.capture("synth-evidence", [run_row("Synthesis", "fast", "Complete"), "1.250s",
-                                        re.compile(r"\bWNS +\+1\.25 ns +TNS +-0\.5 ns"),
-                                        re.compile(r"\bTHS +0 ns"), "ethernet_i",
-                                        resource_total(23)])
+        term.capture("running", [stage_row("Synthesis", "Running")])
+        term.capture("synth-evidence", [
+            run_row("Synthesis", "fast", "Complete"), "1.250s", resource_total(23),
+            re.compile(r"\bWNS +\+1\.25 ns +TNS +-0\.5 ns"), re.compile(r"\bTHS +0 ns"),
+            re.compile(r"\+1\.25 ns +Setup +src/q +→ +dst/d +board-clock\s"),
+            re.compile(r"-0\.5 ns +Hold +pll/q +→ +fifo/d +fast-clock → board-clock"),
+            re.compile(r"board-clock +8 +125 +\+1\.5 +\+0\.16 +Primary +clk_in"),
+            re.compile(r"fast-clock +4 +250 +-0\.25 +\+0\.05 +Generated +pll/CLKOUT +board-clock"),
+            re.compile(r"legacy-clock +20 +50 +— +—"), "├─ ethernet_i",
+        ], absent=["Inspected run · j/k select", "j/k select · Enter preview"])
+        focus(term, "FPGA resources")
+        send(term, b"jjjj")
+        for name, branch in [("lane", "│  ├─ lane"), ("fifo", "│  │  └─ fifo"),
+                             ("control", "│  └─ control"), ("orphan", "└─ orphan")]:
+            term.capture(f"resource-tree-{name}", [branch])
+            send(term, b"j")
+        send(term, b"kkkkkkkk")
         focus(term, "FPGA stages")
+        term.palette("Toggle focused tile hints")
+        term.capture("stage-hints-on", ["Inspected run · j/k select"],
+                     absent=["j/k select · Enter preview"])
+        term.palette("Toggle focused tile hints")
+        term.capture("stage-hints-off", [stage_row("Synthesis", "Complete")],
+                     absent=["Inspected run · j/k select"])
         send(term, b"\r")
         term.capture("selected-stage", ["FPGA EVIDENCE", "Stage duration: 1.250s", "Tool: fixture-vivado"])
         send(term, b"\x1b")
         focus(term, "FPGA artifacts")
+        term.palette("Toggle focused tile hints")
+        term.capture("artifact-hints-on", ["j/k select · Enter preview"],
+                     absent=["Inspected run · j/k select"])
+        term.palette("Toggle focused tile hints")
         send(term, b"j\r")
         term.capture("artifact", ["FPGA EVIDENCE", "FPGA_REPORT_MARKER"])
         send(term, b"\x1b")
@@ -405,7 +452,7 @@ def exercise(base, silver):
                                            stage_row("Synthesis", "Reused"), resource_total(28),
                                            re.compile(r"  B run")])
         for column in ("Complete", "fast"):
-            pattern = rf"run\S+ +(?:Implementation|Synthesis) +fast +Complete"
+            pattern = r"run\S+ +(?:Implementation|Impl|Synthesis|Synth) +fast +Complete"
             matches = [re.search(pattern, line) for line in resumed.splitlines()]
             positions = [match.start() + match.group().index(column) for match in matches if match]
             assert len(positions) == 2 and positions[0] == positions[1], resumed
@@ -416,6 +463,18 @@ def exercise(base, silver):
         send(term, b"j")
         term.capture("pinned", ["PINNED", resource_total(23), re.compile(r"› B run")])
         quit_cleanly(term)
+
+    with start(width=108, height=64) as term:
+        term.capture("narrow-clocks", [
+            "FPGA clocks", "Period ns", "WNS ns", "WHS ns",
+            re.compile(r"board-clock +8 +125 +\+1\.5 +\+0\.16"),
+            re.compile(r"fast-clock +4 +250 +-0\.25 +\+0\.05"),
+        ])
+        focus(term, "FPGA clocks")
+        send(term, b"jjjjj")
+        term.capture("narrow-clock-details", ["Kind Generated", "Source pll/CLKOUT", "Master board-clock"])
+        send(term, b"kkkkk")
+        term.capture("narrow-scroll-back", ["WNS ns", "WHS ns"])
 
     with start() as term:
         term.capture("retained-pin", ["PINNED", "Profile: fast · Through: Synthesis", resource_total(23)])

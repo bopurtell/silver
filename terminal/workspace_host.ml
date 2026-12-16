@@ -374,6 +374,7 @@ type t =
   ; inspection_paste : W.Tile_id.t option
   ; chrome : bool
   ; main_hints : bool
+  ; fpga_main_hints : bool
   ; browser_hints : bool
   ; palette_hints : bool
   ; quit_confirm : bool
@@ -420,6 +421,7 @@ let empty =
   ; inspection_paste = None
   ; chrome = true
   ; main_hints = true
+  ; fpga_main_hints = false
   ; browser_hints = false
   ; palette_hints = true
   ; quit_confirm = true
@@ -1284,6 +1286,16 @@ let tiles t =
       && Option.value_map w.zoomed_tile ~default:true ~f:(W.Tile_id.equal tile.id))
   | _ -> []
 ;;
+
+let fpga_hints_scope t =
+  match active t with
+  | Some { preset = None; _ } ->
+    List.exists (tiles t) ~f:(fun tile -> Fpga_workspace.is_pane tile.kind)
+  | Some { preset; _ } -> P.Presets.Primary_fpga_overview.fpga_preset_id preset
+  | None -> false
+;;
+
+let main_footer_hints t = if fpga_hints_scope t then t.fpga_main_hints else t.main_hints
 
 let focused t =
   Option.bind t.focus ~f:(fun id ->
@@ -4445,7 +4457,7 @@ let catalog
     ; command "host.chrome" "Toggle host chrome" "header footer" Toggle_chrome
     ; command
         "host.hints.main"
-        ((if t.main_hints then "Hide" else "Show")
+        ((if main_footer_hints t then "Hide" else "Show")
          ^ " main window control hints (Space c h)")
         "toggle bottom footer keys help hints show restore"
         Toggle_main_hints
@@ -4679,6 +4691,7 @@ let catalog
          ; "fpga-runs"
          ; "fpga-stages"
          ; "fpga-timing"
+         ; "fpga-clocks"
          ; "fpga-resources"
          ; "fpga-artifacts"
          ; "fpga-log"

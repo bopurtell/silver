@@ -210,11 +210,23 @@ let read_evidence ~root ~directory =
       |> fun rows -> List.take rows 128
     in
     let string f key = C.string (C.field f key) in
+    let optional_string f key = Option.map (C.optional f key) ~f:C.string in
     let number f key = finite key (C.field f key) in
-    let clocks = rows "clocks" (fun f ->
+    let clocks = rows "clocks" (fun f : Run.clock ->
       let period_ns = number f "period_ns" in
       if Float.(period_ns <= 0.) then C.fail "Invalid FPGA clock period";
-      { Run.name = string f "name"; period_ns })
+      let kind = optional_string f "kind" in
+      Option.iter kind ~f:(fun kind ->
+        if not (List.mem [ "primary"; "generated"; "virtual"; "unknown" ] kind ~equal:String.equal)
+        then C.fail "Invalid FPGA clock kind");
+      { name = string f "name"
+      ; period_ns
+      ; kind
+      ; source = optional_string f "source"
+      ; master = optional_string f "master"
+      ; wns_ns = optional_number f "wns_ns"
+      ; whs_ns = optional_number f "whs_ns"
+      })
     in
     let paths = rows "paths" (fun f ->
       let delay_type = Option.map (C.optional f "delay_type") ~f:(function
@@ -222,7 +234,13 @@ let read_evidence ~root ~directory =
         | `String "min" -> Hold
         | _ -> C.fail "Invalid FPGA path delay type")
       in
-      { Run.from = string f "from"; to_ = string f "to"; slack_ns = number f "slack_ns"; delay_type })
+      { Run.from = string f "from"
+      ; to_ = string f "to"
+      ; slack_ns = number f "slack_ns"
+      ; delay_type
+      ; from_clock = optional_string f "from_clock"
+      ; to_clock = optional_string f "to_clock"
+      })
     in
     let hierarchy = rows "hierarchy" (fun f ->
       { Run.name = string f "name"
@@ -533,9 +551,22 @@ let snapshot_of_receipt ~active_jobs ~details ~root ~directory (receipt : receip
   then diagnostics := "Progress: completed run lacks completed stages" :: !diagnostics;
   let valid_result = Option.filter result ~f:(fun _ -> complete_stages && List.is_empty !diagnostics) in
   let evidence =
-    if details
-    then read_evidence ~root ~directory |> validated "Evidence" |> Option.value ~default:empty_evidence
-    else empty_evidence
+    if not details then empty_evidence
+    else (
+      let evidence =
+        read_evidence ~root ~directory |> validated "Evidence" |> Option.value ~default:empty_evidence
+      in
+      match valid_result, evidence.clocks with
+      | Some { artifacts; _ }, (_ :: _ as clocks) when
+          List.for_all clocks ~f:(fun clock ->
+            Option.is_none clock.kind && Option.is_none clock.source && Option.is_none clock.master
+            && Option.is_none clock.wns_ns && Option.is_none clock.whs_ns)
+          && List.for_all evidence.paths ~f:(fun path ->
+            Option.is_none path.from_clock && Option.is_none path.to_clock) ->
+        let output = Filename.concat directory output_name in
+        let clocks = Fpga_legacy_clocks.enrich ~root ~output ~artifacts ~stage:receipt.action.stage clocks in
+        { evidence with clocks }
+      | _ -> evidence)
   in
   let metrics = Option.value_map valid_result ~default:(metrics []) ~f:(fun r -> r.measurements) in
   let timing, drc = assessments metrics in

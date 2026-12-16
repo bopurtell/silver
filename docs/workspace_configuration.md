@@ -148,9 +148,9 @@ To customize a stock definition:
 4. Reference it with `(definition (Custom my-overview))` in a workspace instance.
 5. Change the top-level `id` to identify your composition, and validate the file.
 
-The reserved keys `overview`, `timing`, `testing` and `waveforms` identify immutable
-built-ins. Complete stock exports are accepted while their reserved definitions
-match the installed catalog. For upgrade-independent files, omit unchanged reserved
+Reserved keys such as `overview`, `fpga-overview`, `fpga-ip-overview`, `timing`,
+`testing` and `waveforms` identify built-ins. Complete stock exports are accepted
+when their reserved definitions match the installed catalog. For upgrade-independent files, omit unchanged reserved
 definitions and reference them with `Builtin`; copy and rename any definition you
 want to own. Built-ins remain available even in an entirely custom composition.
 
@@ -231,7 +231,9 @@ appropriate desk. This example shows all the optional fields:
 ((version 1)
  (default_target ((kind Image) (id mac-validation)))
  (image_layout layouts/board.sexp)
+ (image_overview board-overview)
  (ip_layout layouts/ip.sexp)
+ (ip_overview ip-overview)
  (chip_layout layouts/chip.sexp)
  (default_layout layouts/default.sexp))
 ```
@@ -260,16 +262,49 @@ limited to 64 KiB. A malformed manifest or invalid layout is reported and Silver
 can start with stock defaults. No parent directories are searched.
 `.silver/project.json` remains the separate Bazel project configuration.
 
-Use `(definition (Builtin fpga-overview))` for a board image desk or
-`(definition (Builtin fpga-ip-overview))` for an IP desk. Both FPGA Overview
-presets have a workspace strip, target controls, runs, stages, timing, resources,
-artifacts and a log. The image desk gives implementation stages more space; the
-IP desk gives more room to runs and utilization. A custom definition can
-rearrange the same FPGA tile kinds: `fpga-target`, `fpga-runs`, `fpga-stages`,
-`fpga-timing`, `fpga-resources`, `fpga-artifacts` and `fpga-log`.
+The tab name **Overview** is a label. The built-in definitions are `overview`
+for ASIC, `fpga-overview` for a board image, and `fpga-ip-overview` for IP.
+Use `(definition (Builtin fpga-overview))` to follow Silver's image defaults,
+or put a custom definition in the repository layout to choose which tiles
+appear, their order, relative sizes, and presentation. Both approaches use
+the same Silver renderers. The FPGA tile kinds are `fpga-target`, `fpga-runs`,
+`fpga-stages`, `fpga-timing`, `fpga-clocks`, `fpga-resources`, `fpga-artifacts`
+and `fpga-log`. Use `workspace-tabs` for the Project menu and tab strip.
+
+For example, to hide the shortcut row on one Stages tile, use this entry
+in the custom definition's `tiles` list at the position of its `fpga-stages`
+view:
+
+```sexp
+((key fpga-stages) (presentation (((hints (false))))))
+```
+
+`Toggle focused tile hints` overrides this choice locally. The bottom
+shortcut bar is a separate preference: press **Space c h** in FPGA Overview.
+
+### Give a project its own default Overview
+
+`image_overview` and `ip_overview` are optional **custom definition keys**
+in the corresponding layout files. Use them when the project's arrangement
+should also be the default for the FPGA Overview restore commands. For
+example, with `(image_overview board-overview)`, define `board-overview`
+in `layouts/board.sexp` and make the first workspace of the first window
+(`key main`) this instance:
+
+```sexp
+((key fpga-overview) (name Overview) (definition (Custom board-overview)))
+```
+
+The project owns the definition. Silver uses the Image preset identity for
+navigation and restore, so **ov** still finds it. Avoid a separate reference
+to the built-in Image preset in the same composition. The IP variant works
+the same way with its own definition. Omit the two `*_overview` fields when
+using ordinary built-ins or an independent custom workspace.
 
 The selected target kind picks the initial composition. Changing targets later
 updates what FPGA tiles show and retains the current workspace layout.
+To pick up a revised project Overview, reopen the project and choose
+**Restore default layout: Overview (hide extras)** in an FPGA-only project.
 To add a repository composition to a saved session, use
 [explicit additive application](#explicit-additive-application) with the
 referenced layout file, such as `.silver/layouts/ip.sexp`.
@@ -280,8 +315,9 @@ If your saved desk has only Testing, Waveforms and Editor, open **Space c c**
 and choose **Open FPGA Overview**. This puts **Overview** first. When an old
 stock arrangement has both **1 Overview** and **5 FPGA Overview**, Silver
 recognizes that pair at startup and closes the duplicate without deleting it.
-An explicit `--workspace-config` skips this upgrade. Customized desks are
-preserved. See [FPGA layouts and upgrades](fpga_projects.md#layouts-and-upgrades)
+An older stock FPGA Overview can also gain the Clocks tile at startup.
+An explicit `--workspace-config` skips these upgrades. See
+[FPGA layouts and upgrades](fpga_projects.md#layouts-and-upgrades)
 for restore and reopen commands.
 
 ## First startup and saved sessions

@@ -42,7 +42,7 @@ terminal cannot fit the normal composition.
 For the ASIC Overview this restores tabs across the top, Session/Runs/Resources/
 Stage checklist/Planned run down the left, and the domain panels down the right.
 The FPGA Image and IP presets instead put the project menu and workspace tabs
-on the first row, above the target, runs, stages, timing, resources, artifacts
+on the first row, above the target, runs, stages, timing, clocks, resources, artifacts
 and console tiles. To change the emphasis of the current Overview, restore
 the **FPGA Overview (Image)** or **FPGA Overview (IP)** preset in that tab.
 
@@ -72,10 +72,12 @@ whose pin remains stored. Repeating the command does not accumulate new tiles.
 The older additive commands retain their original behavior. The stock
 [duplicate FPGA tab upgrade](fpga_projects.md#layouts-and-upgrades) is a
 separate startup operation.
-The built-in definitions in `terminal/workspaces/` are the default source of truth;
-this command does not freeze a private copy of an old version or save a custom
-arrangement as a new default. Portable template export/import remains available
-separately.
+Silver normally uses the built-in definitions in `terminal/workspaces/`.
+A project can [name its own Image and IP definitions](workspace_configuration.md#give-a-project-its-own-default-overview)
+in `.silver/project.sexp`. Restoring the corresponding FPGA preset then uses
+the project's tile membership, Fit tree and presentation defaults. Personal
+overrides still take precedence. Portable template export/import remains
+available separately.
 
 ## Captured commands and failures
 

@@ -712,6 +712,23 @@ let fpga_layout_kind = function
   | Synthesis -> Presets.Synthesis
 ;;
 
+let fpga_repository_overview session preset =
+  if Option.is_some session.workspace_config
+     || not (List.mem session.hello.capabilities
+               Workspace.Mutation.fpga_layout_definition_capability ~equal:String.equal)
+  then None
+  else (
+    let kind =
+      match preset with
+      | "fpga-overview" -> Some Presets.Image
+      | "fpga-ip-overview" -> Some Presets.Synthesis
+      | _ -> None
+    in
+    Option.bind kind ~f:(fun kind ->
+      Option.bind session.fpga.project_layout ~f:(fun project ->
+        Presets.Project.overview project ~kind)))
+;;
+
 let fpga_repository_target fpga catalog =
   Option.bind fpga.project_layout ~f:Presets.Project.default_target
   |> Option.bind ~f:(fun target ->
@@ -1236,6 +1253,7 @@ let load_presentation_preferences session =
              ; resource_orientations = []
              ; chrome = true
              ; main_hints = true
+             ; fpga_main_hints = false
              ; browser_hints = false
              ; palette_hints = true
              ; quit_confirm = true
@@ -2034,9 +2052,9 @@ let restore_default_layout session (captured : Host.capture) ticket workspace de
                     Mutate
                       { expected_revision = captured.revision
                       ; mutation =
-                          Silver_workspaces.Definition.restore
-                            definition
-                            ~workspace
+                          (match fpga_repository_overview session definition.Silver_workspaces.Definition.id with
+                           | Some definition -> Restore_fpga_layout { workspace; definition }
+                           | None -> Silver_workspaces.Definition.restore definition ~workspace)
                       }
                 })
           in
@@ -2903,30 +2921,48 @@ let reconcile_primary_fpga_overview session =
   let fpga = session.fpga in
   match session.host.registry, fpga_target fpga with
   | Some snapshot, Some target when not fpga.overview_checked ->
-    fpga.overview_checked <- true;
-    if not (fpga_layout_editable session) || session.registry_busy
-    then return ()
-    else (
-      match snapshot.windows with
-      | [] -> return ()
-      | window :: _ ->
-        let plan registry =
-          Presets.Primary_fpga_overview.duplicate registry ~window:window.id
-            ~kind:(fpga_layout_kind target.kind)
-            ~personalized:(fpga_workspace_personalized session registry)
-        in
-        (match plan snapshot with
-         | None -> return ()
-         | Some (mutation, _) ->
-           mutate_workspace session ~expected_revision:snapshot.revision
-             ~current:(fun () ->
-               phys_equal session.fpga fpga && fpga_layout_editable session
-               && Option.exists session.host.registry ~f:(fun current ->
-                 Workspace.Session_id.equal current.session_id snapshot.session_id
-                 && current.revision = snapshot.revision
-                 && Option.exists (plan current) ~f:(fun (next, _) ->
-                   Workspace.Mutation.equal mutation next)))
-             mutation))
+     if session.registry_busy
+     then return ()
+     else (
+       fpga.overview_checked <- true;
+       if not (fpga_layout_editable session)
+       then return ()
+       else (
+         let apply plan =
+           match session.host.registry with
+           | Some registry when phys_equal session.fpga fpga ->
+             (match plan registry with
+              | None -> return ()
+              | Some mutation ->
+                mutate_workspace session ~expected_revision:registry.revision
+                  ~current:(fun () ->
+                    phys_equal session.fpga fpga && fpga_layout_editable session
+                    && Option.exists session.host.registry ~f:(fun current ->
+                      Workspace.Session_id.equal current.session_id snapshot.session_id
+                      && current.revision = registry.revision
+                      && Option.exists (plan current) ~f:(Workspace.Mutation.equal mutation)))
+                  mutation)
+           | _ -> return ()
+         in
+         let in_main_window plan registry =
+           Option.bind (List.hd registry.Workspace.Snapshot.windows) ~f:(fun window ->
+             plan registry ~window:window.id)
+         in
+         let%bind () =
+           apply (in_main_window (fun registry ~window ->
+             Presets.Primary_fpga_overview.duplicate registry ~window
+               ~kind:(fpga_layout_kind target.kind)
+               ~personalized:(fpga_workspace_personalized session registry)
+             |> Option.map ~f:fst))
+         in
+         if List.mem session.hello.capabilities
+              Workspace.Mutation.fpga_layout_definition_capability ~equal:String.equal
+         then
+           apply (in_main_window (fun registry ~window ->
+             Presets.Primary_fpga_overview.clock_upgrade registry ~window ~replacement:(fun preset ->
+               Option.value_or_thunk (fpga_repository_overview session preset) ~default:(fun () ->
+                 Presets.builtins preset |> Or_error.ok_exn))))
+         else return ()))
   | _ -> return ()
 ;;
 
@@ -5921,8 +5957,11 @@ let render
                   | Some (directory, lines) when String.equal directory run.directory -> lines
                   | _ -> [ "No console output available yet." ])
              in
-              let rows = Fpga_ui.rows ~pane ~width ~height ~scroll:(Host.local session.host tile.id).scroll
-                ~saved ~catalog:fpga.catalog ~runs ~log in
+              let rows =
+                Fpga_ui.rows ~pane ~width ~height ~hints:(Host.policy session.host tile).hints
+                  ~scroll:(Host.local session.host tile.id).scroll
+                  ~saved ~catalog:fpga.catalog ~runs ~log
+              in
              let rows =
                if Fpga_ui.equal_pane pane Target
                 then rows @ List.map (Option.to_list fpga.layout_notice)
@@ -8933,7 +8972,7 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
                  if Fpga_ui.equal_pane pane Log then None else artifact)) ~exit)
            | Log, Follow -> effect (fun () -> scroll (fun _ -> 0))
            | Log, (Move n | Scroll n) -> effect (fun () -> scroll (fun old -> old - n))
-           | (Timing | Resources), (Move n | Scroll n) ->
+            | (Clocks | Timing | Resources), (Move n | Scroll n) ->
              effect (fun () -> scroll (fun old -> old + n))
            | Target, Details ->
              effect (fun () -> text (
@@ -10513,15 +10552,19 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
       session.host <- { session.host with chrome = not session.host.chrome };
       Effect.of_deferred_thunk (fun () -> save_presentation_preferences session)
     | Toggle_main_hints ->
-      let main_hints = not session.host.main_hints in
+      let shown = not (Host.main_footer_hints session.host) in
       session.host
-      <- { session.host with
-           main_hints
-         ; notice =
-             (if main_hints
-              then "Main window control hints shown"
-              else "Main window control hints hidden; Space c h restores")
-         };
+      <-
+        if Host.fpga_hints_scope session.host
+        then { session.host with fpga_main_hints = shown; notice = "" }
+        else
+          { session.host with
+            main_hints = shown
+          ; notice =
+              (if shown
+               then "Main window control hints shown"
+               else "Main window control hints hidden; Space c h restores")
+          };
       Effect.of_deferred_thunk (fun () -> save_presentation_preferences session)
     | Toggle_browser_hints ->
       session.host <- { session.host with browser_hints = not session.host.browser_hints };

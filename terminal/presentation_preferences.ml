@@ -44,6 +44,7 @@ type t =
   ; layout_mode : Host.layout_mode
   ; chrome : bool
   ; main_hints : bool option [@sexp.option]
+  ; fpga_main_hints : bool option [@sexp.option]
   ; browser_hints : bool option [@sexp.option]
   ; palette_hints : bool option [@sexp.option]
   ; quit_confirm : bool option [@sexp.option]
@@ -80,6 +81,8 @@ let path ~state_directory ~project_key =
 (* The current schema also adds the optional Timing detail count. A missing field inherits the
    current default; a saved zero remains index-only. *)
 (* Quit confirmation choices are optional too: older project preferences inherit both true. *)
+(* FPGA footer hints have a separate opt-in. Older files wrote main_hints for every
+   project, even when the user had never toggled it. *)
 let schema_version = 6
 
 let appearance_of_overrides (o : T.overrides) ~tile ~workspace ~kind =
@@ -108,6 +111,7 @@ let capture ~project_key (host : Host.t) =
   ; layout_mode = host.layout_mode
   ; chrome = host.chrome
   ; main_hints = Some host.main_hints
+  ; fpga_main_hints = Option.some_if host.fpga_main_hints true
   ; browser_hints = Option.some_if host.browser_hints true (* absent in older files: off *)
   ; palette_hints = Some host.palette_hints
   ; quit_confirm = Some host.quit_confirm
@@ -293,6 +297,7 @@ let apply t (host : Host.t) =
     ; layout_mode = t.layout_mode
     ; chrome = t.chrome
     ; main_hints = Option.value t.main_hints ~default:true
+    ; fpga_main_hints = Option.value t.fpga_main_hints ~default:false
     ; browser_hints = Option.value t.browser_hints ~default:false
     ; palette_hints = Option.value t.palette_hints ~default:true
     ; quit_confirm = Option.value t.quit_confirm ~default:true
@@ -333,6 +338,7 @@ let%test_unit "preload schema migration and durable explicit policy" =
       ; timing_preload = None
       ; timing_preload_details = None
       ; main_hints = (if schema_version = 1 then None else Some true)
+      ; fpga_main_hints = None
       ; palette_hints = (if schema_version = 1 then None else Some true)
       ; tile_appearance = (if schema_version < 3 then None else Some [])
       }
@@ -816,6 +822,28 @@ let%test_unit "main-window and palette hints persist independently of global chr
   in
   assert (not restored.chrome);
   assert (restored.main_hints && restored.palette_hints)
+;;
+
+let%test_unit "legacy FPGA footer settings preserve saved headers and hide footer hints" =
+  let registry =
+    W.initial ~session_id:(W.Session_id.of_string "fpga-hints")
+    |> fun registry ->
+    W.apply registry (Initialize_config Silver_workspaces.Presets.fpga_config)
+    |> Result.ok |> Option.value_exn
+  in
+  let stage = List.find_exn registry.tiles ~f:(fun tile -> String.equal tile.kind "fpga-stages") in
+  let host = Host.receive Host.empty registry in
+  let host, _ = Host.set_presentation host stage.id { T.inherit_ with header = Some false } in
+  let round_trip host =
+    capture ~project_key:"fpga-hints" host |> encode |> decode ~project_key:"fpga-hints"
+    |> fun saved -> apply saved (Host.receive Host.empty registry)
+  in
+  let restored = round_trip host in
+  assert (restored.main_hints && not (Host.main_footer_hints restored));
+  assert (Option.equal Bool.equal (Host.local restored stage.id).presentation.header (Some false));
+  assert (Host.main_footer_hints (round_trip { host with fpga_main_hints = true }));
+  let testing = List.find_exn registry.workspaces ~f:(fun w -> String.equal w.name "Testing") in
+  assert (Host.main_footer_hints (Host.switch restored testing.id))
 ;;
 
 let%test_unit "every persisted tile appearance field round-trips, resets and is guarded" =

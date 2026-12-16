@@ -43,13 +43,15 @@ program boards.
 - **FPGA stages:** See live progress and recorded stage durations. **j/k**
   selects a stage and **Enter** shows its status, duration, and run provenance.
   A stage outside the attempted endpoint is marked **Not requested**.
-- **FPGA timing** and **FPGA resources:** Inspect slack, clock and path samples,
-  DRC counts, utilization totals, and utilization by hierarchy when the
-  provider supplies them. Positive slack uses a `+` sign and the theme's success
-  color; negative slack uses a `-` sign and the error color. An em dash means
-  the value wasn't reported. Scroll with **j/k** or **[ / ]**. The tool outcome,
-  timing evidence, and DRC evidence are reported separately; a completed run
-  does not imply timing closure or design acceptance.
+- **FPGA timing:** See design-wide setup and hold, DRC counts, and sampled
+  paths. Positive slack has a `+` and the theme's success color; negative slack
+  has a `-` and the error color. Zero is neutral. A dash (`—`) means unavailable.
+- **FPGA clocks:** Compare the period, frequency, and worst same-clock setup
+  and hold checks for each reported clock. See [Reading slack](#reading-slack).
+- **FPGA resources:** Read utilization by instance. Branches connect children
+  to their parent. A parent includes its descendants, so adding the rows
+  double-counts resources. A parenthesized Vivado row represents logic local
+  to that instance. Use **j/k** or **[ / ]** to scroll these evidence tiles.
 - **FPGA artifacts:** **j/k** selects an artifact and **Enter** opens its
   preview. Incomplete runs can expose partial RTL and reports. **FPGA console**
   follows the selected attempt; use **[ / ]** to scroll and **f** to return to
@@ -67,6 +69,45 @@ own `_build/silver-fpga/` directory. Keep that directory to inspect a run
 after restarting Silver. Deleting the project build directory removes these
 retained runs. Pin/follow, the comparison baseline, and the launch and stage
 selections are saved per project environment.
+
+The FPGA Overview hides the Stages and Artifacts shortcut rows by default.
+Focus either tile and choose **Space c c → Toggle focused tile hints** to
+show its shortcuts. **Space c h** toggles the bottom control hints.
+
+### Reading slack
+
+Slack belongs to a **timing check on a path**. The launch and capture clocks
+can be the same clock or two related clocks. The timing tool accounts for
+edge relationships, clock distribution, uncertainty, device delays, and
+applicable I/O constraints.
+
+| Check | Margin | Worst in FPGA timing |
+| --- | --- | --- |
+| Setup (max) | Required time − latest data arrival | WNS |
+| Hold (min) | Earliest data arrival − required time | WHS |
+
+For example, a setup check with a required time of 14.637 ns and an arrival
+time of 8.578 ns has **+6.059 ns** of margin. The worst hold check might be
+on another clock. TNS and THS sum the negative endpoint margins for setup
+and hold. A completed run can still have violations.
+
+**FPGA clocks** uses Vivado's *Intra Clock Table*. It excludes inter-clock
+and other path groups, so the worst visible row need not match the design
+summary. A clock's MHz value is derived from its constrained period, not
+measured on the board. When the provider supplies the information:
+
+- A **primary** clock establishes a timing reference, often at an input port.
+- A **generated** clock has a defined relationship to a master clock, such
+  as an MMCM output or a constrained divide-by-four. A clock enable by itself
+  does not create a new clock.
+- A **virtual** clock is a timing reference without a physical clock source,
+  often used for I/O constraints.
+
+The path list is a sample, not the source of the per-clock numbers. Newer
+runs can identify a path's launch and capture clocks. For older runs, Silver
+can recover same-clock margins from a retained timing summary. To see the
+underlying timing checks, open the timing report in **FPGA artifacts**.
+The **Shift+D** path diagram currently accepts ASIC timing reports only.
 
 ### Continue from a checkpoint
 
@@ -87,6 +128,12 @@ extras)** restores that tab using the selected target's Image or IP preset.
 Switching targets alone keeps your tile arrangement. To choose a different
 arrangement, use the named **FPGA Overview (Image)** or **FPGA Overview (IP)**
 restore command on the tab you want to change.
+
+An older stock FPGA Overview gains the Clocks tile on reopening. If you have
+a personal arrangement, **Add fpga-clocks tile** adds it without resetting
+the desk. To use the project's own Image or IP arrangement, use the named
+restore command. A repository can [supply its own defaults](workspace_configuration.md#give-a-project-its-own-default-overview)
+for both.
 
 When Silver recognizes the old stock pair of **1 Overview** and **5 FPGA
 Overview** in an FPGA-only project, it keeps the first tab and closes the

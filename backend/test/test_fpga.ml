@@ -17,6 +17,191 @@ let catalog =
 
 let ok = function Ok value -> value | Error reason -> failwith reason
 
+let test_legacy_clock_sexp () =
+  let clock = Sexp.of_string "((name clock_i) (period_ns 8))" |> M.clock_of_sexp in
+  assert (M.equal_clock clock
+    { name = "clock_i"; period_ns = 8.; kind = None; source = None; master = None
+    ; wns_ns = None; whs_ns = None });
+  let path = Sexp.of_string "((from Q) (to_ D) (slack_ns 1) (delay_type Setup))" |> M.timing_path_of_sexp in
+  assert (Option.is_none path.from_clock && Option.is_none path.to_clock)
+;;
+
+let test_legacy_clocks ~root (declared : C.t) =
+  let new_run stage =
+    let action : A.t =
+      { kind = Image; id = "demo"; stage; catalog_digest = declared.digest
+      ; profile = None; resume = None }
+    in
+    let job = Job_id.of_string ("clock-test-" ^ A.Stage.name stage) in
+    let run = R.allocate ~root ~environment:Inherit_daemon ~job action |> ok in
+    Core_unix.mkdir (Filename.concat root (R.output run));
+    ok (R.finish run Complete None);
+    run
+  in
+  let run = new_run Bitstream in
+  let output = Filename.concat root (R.output run) in
+  let write_for run path data =
+    Out_channel.write_all (Filename.concat root (Filename.concat (R.output run) path)) ~data
+  in
+  let publish_for (run : R.t) artifacts =
+    let artifacts = Yojson.Safe.to_string (`List (List.map artifacts ~f:(fun name -> `String name))) in
+    write_for run "result.json" (sprintf
+      {|{"schema_version":1,"kind":"image","id":"demo","stage":"%s","part":"xc7a100tcsg324-1",
+         "top":"_top$0","artifacts":%s,"wns_ns":-19,"whs_ns":-23}|}
+      (A.Stage.name run.receipt.action.stage) artifacts)
+  in
+  let write = write_for run in
+  let publish = publish_for run in
+  let inspect () = R.snapshot ~root ~directory:run.directory () |> ok in
+  let clock name =
+    List.find_exn (inspect ()).evidence.clocks ~f:(fun (clock : M.clock) -> String.equal clock.name name)
+  in
+  let expect (clock : M.clock) ~kind ~source ~wns ~whs =
+    assert (Option.equal String.equal clock.kind kind);
+    assert (Option.equal String.equal clock.source source);
+    assert (Option.equal Float.equal clock.wns_ns wns);
+    assert (Option.equal Float.equal clock.whs_ns whs)
+  in
+  let report rows =
+    {|--------------------------
+| Intra Clock Table
+| -----------------
+--------------------------
+
+Clock                 WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints
+-----                 -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------     --------     --------  ----------------------  --------------------
+|} ^ rows ^
+    {|
+
+--------------------------
+| Inter Clock Table
+| -----------------
+--------------------------
+board sibling -10 0 0 3 -20 0 0 3
+| Other Path Groups Table
+**async_default** board board -13 0 0 3 -21 0 0 3
+|}
+  in
+  let route = "post_route_timing.rpt" in
+  let synth = "post_synth_timing.rpt" in
+  let xdc = "input-01.xdc" in
+  let evidence = "evidence.json" in
+  let old_clocks =
+    {|{"clocks":[{"name":"board","period_ns":10},{"name":"sibling","period_ns":40},
+        {"name":"generated_test","period_ns":2},{"name":"pulse_only","period_ns":10},
+        {"name":"virtual","period_ns":40}],"paths":[{"from":"clk_port","to":"D","slack_ns":-0.7}]}|}
+  in
+  let row name wns whs =
+    sprintf "%-16s%13s%13s%23s%21s%13s%13s%23s%21s%13s%13s%24s%22s"
+      name wns "0" "0" "3" whs "0" "0" "3" "3" "0" "0" "3"
+  in
+  let route_rows =
+    String.concat ~sep:"\n"
+      [ row "board" "-0.7" "0.22"
+      ; row "sibling" "8" "N/A"
+      ; "  generated_test       -0.787       -9.375                     18                   20        0.213        0.000                      0                   20        0.500        0.000                       0                    20"
+      ; "pulse_only                                                                                                                                                          4.500        0.000                       0                     2"
+      ]
+  in
+  let synth_report = report (row "board" "1.2" "0.3") in
+  let constraints =
+    "set_property -dict {PACKAGE_PIN E3 IOSTANDARD LVCMOS33} [get_ports clk_port]\n\
+     create_clock -period 10 -name board -waveform {0 5} [get_ports clk_port]\n\
+     create_clock -name sibling -period 41 [get_ports {other_port}]\n\
+     set_clock_groups -asynchronous \\\n -group [get_clocks board] -group [get_clocks sibling]\n\
+     # create_clock -period 40 -name virtual [get_ports invented]"
+  in
+  write route (report route_rows);
+  write synth synth_report;
+  write xdc constraints;
+  publish [ route; synth; xdc ];
+  assert (List.is_empty (inspect ()).evidence.clocks);
+  write evidence old_clocks;
+  let enriched = inspect () in
+  assert (enriched.validated && List.is_empty enriched.diagnostics);
+  expect (clock "board") ~kind:(Some "primary") ~source:(Some "clk_port") ~wns:(Some (-0.7)) ~whs:(Some 0.22);
+  expect (clock "sibling") ~kind:None ~source:None ~wns:(Some 8.) ~whs:None;
+  expect (clock "generated_test") ~kind:None ~source:None ~wns:(Some (-0.787)) ~whs:(Some 0.213);
+  expect (clock "pulse_only") ~kind:None ~source:None ~wns:None ~whs:None;
+  expect (clock "virtual") ~kind:None ~source:None ~wns:None ~whs:None;
+  List.iter [ A.Stage.Rtl, None, None; Synth, Some 1.2, Some 0.3; Implement, Some (-0.7), Some 0.22 ]
+    ~f:(fun (stage, wns, whs) ->
+      let other = new_run stage in
+      write_for other route (report route_rows);
+      write_for other synth synth_report;
+      write_for other evidence old_clocks;
+      publish_for other [ route; synth ];
+      let snapshot = R.snapshot ~root ~directory:other.directory () |> ok in
+      assert snapshot.validated;
+      expect (List.hd_exn snapshot.evidence.clocks) ~kind:None ~source:None ~wns ~whs);
+  let old_path = List.hd_exn enriched.evidence.paths in
+  assert (Option.is_none old_path.from_clock && Option.is_none old_path.to_clock);
+  let history =
+    R.snapshots ~root ~target:None () |> ok
+    |> List.find_exn ~f:(fun row -> String.equal row.directory run.directory)
+  in
+  assert (List.is_empty history.evidence.clocks);
+  let malformed_reports =
+    [ report (route_rows ^ "\n" ^ row "board" "1" "1")
+    ; report (row "board" "NaN" "broken")
+    ; report "board 1 0 0 3 1 0 0 3 3 0 0 3"
+    ; String.prefix (report route_rows) 480
+    ; report route_rows ^ String.make (2 * 1024 * 1024) ' '
+    ]
+  in
+  List.iter malformed_reports ~f:(fun text ->
+    write route text;
+    expect (clock "board") ~kind:(Some "primary") ~source:(Some "clk_port") ~wns:None ~whs:None);
+  write route (report route_rows);
+  publish [ synth; xdc ];
+  expect (clock "board") ~kind:(Some "primary") ~source:(Some "clk_port") ~wns:None ~whs:None;
+  publish [];
+  expect (clock "board") ~kind:None ~source:None ~wns:None ~whs:None;
+  publish [ route; xdc ];
+  List.iter
+    [ "if {0} {\ncreate_clock -period 10 -name board [get_ports false_port]\n}"
+    ; constraints ^ "\ncreate_clock -period 10 -name board [get_ports other_port]"
+    ; constraints ^ "\nset_property FOO nested{[source foreign.tcl]}"
+    ]
+    ~f:(fun xdc_text ->
+      write xdc xdc_text;
+      expect (clock "board") ~kind:None ~source:None ~wns:(Some (-0.7)) ~whs:(Some 0.22));
+  write xdc constraints;
+  Core_unix.symlink ~target:route ~link_name:(Filename.concat output "report-link.rpt");
+  List.iter [ "../output/" ^ route; "report-link.rpt"; "missing.rpt" ] ~f:(fun unsafe ->
+    publish [ route; xdc; unsafe ];
+    assert (not (inspect ()).validated);
+    expect (clock "board") ~kind:None ~source:None ~wns:None ~whs:None);
+  publish [ route; xdc ];
+  write evidence
+    {|{"clocks":[{"name":"board","period_ns":10,"kind":"generated","source":"u_clk/OUT","master":"input","wns_ns":-0.3},
+                 {"name":"sibling","period_ns":40,"kind":"unknown"}],
+       "paths":[{"from":"Q","to":"D","slack_ns":-0.3,"from_clock":"input","to_clock":"board"},
+                {"from":"Q","to":"D","slack_ns":0,"to_clock":"board"}]}|};
+  let modern = inspect () in
+  expect (clock "board") ~kind:(Some "generated") ~source:(Some "u_clk/OUT") ~wns:(Some (-0.3)) ~whs:None;
+  expect (clock "sibling") ~kind:(Some "unknown") ~source:None ~wns:None ~whs:None;
+  assert (Option.equal String.equal (clock "board").master (Some "input"));
+  let first, second = match modern.evidence.paths with [ a; b ] -> a, b | _ -> assert false in
+  assert (Option.equal String.equal first.from_clock (Some "input"));
+  assert (Option.equal String.equal first.to_clock (Some "board"));
+  assert (Option.is_none second.from_clock && Option.equal String.equal second.to_clock (Some "board"));
+  List.iter
+    [ {|"clocks":[{"name":"board","period_ns":10,"kind":"estimated"}]|}
+    ; {|"clocks":[{"name":"board","period_ns":10,"source":""}]|}
+    ; {|"clocks":[{"name":"board","period_ns":10,"master":null}]|}
+    ; {|"clocks":[{"name":"board","period_ns":10,"wns_ns":"0.5"}]|}
+    ; {|"clocks":[{"name":"board","period_ns":10,"whs_ns":Infinity}]|}
+    ; {|"paths":[{"from":"Q","to":"D","slack_ns":0,"from_clock":"a\nb"}]|}
+    ; {|"paths":[{"from":"Q","to":"D","slack_ns":0,"to_clock":10}]|}
+    ]
+    ~f:(fun invalid ->
+      write evidence ("{" ^ invalid ^ "}");
+      let snapshot = inspect () in
+      assert (snapshot.validated && not (List.is_empty snapshot.diagnostics));
+      assert (List.is_empty snapshot.evidence.clocks && List.is_empty snapshot.evidence.paths))
+;;
+
 let test_modern ~root ~load =
   let modern =
     String.substr_replace_first catalog ~pattern:{|"ip":|}
@@ -202,6 +387,7 @@ let test_modern ~root ~load =
 ;;
 
 let () =
+  test_legacy_clock_sexp ();
   let root = Filename_unix.temp_dir "silver-fpga-test-" "" in
   Exn.protect ~finally:(fun () ->
     Core_unix.fork_exec ~prog:"rm" ~argv:[ "rm"; "-rf"; "--"; root ] ()
@@ -276,7 +462,8 @@ let () =
       assert (Option.exists receipt.outcome ~f:(fun (state, _) -> Job.State.equal state Complete));
       assert (String.equal "// RTL"
         (fst (ok (R.preview ~root ~directory:run.directory ~artifact:(Some "design.v")))));
-       ignore (load (catalog ^ "\n") |> ok : C.t option);
-       assert (Result.is_error (R.preflight next));
-       test_modern ~root ~load)
+      test_legacy_clocks ~root declared;
+      ignore (load (catalog ^ "\n") |> ok : C.t option);
+      assert (Result.is_error (R.preflight next));
+      test_modern ~root ~load)
 ;;
