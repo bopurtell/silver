@@ -2,32 +2,46 @@ open! Core
 open Bonsai_term
 module H = Workspace_host
 
+(* The same object can be reached from a category or a search result. Its key
+   survives catalog updates and does not depend on row order or display labels. *)
 type item =
-  { label : string
+  { key : unit ref
+  ; label : string
   ; destination : string
   ; commands : H.command list
+  ; children : item list option
   }
 
-let item label destination commands =
-  { label = Artifact_view.safe label
+let item ?children label destination commands =
+  { key = ref ()
+  ; label = Artifact_view.safe label
   ; destination = Artifact_view.safe destination
   ; commands
+  ; children
   }
 ;;
 
-let profile_items chip flows =
-  List.concat_map flows ~f:(fun (flow, profiles) ->
-    item ("    " ^ flow) (chip ^ "/" ^ flow) []
-    :: List.map profiles ~f:(fun profile ->
-      item
-        ("      " ^ profile)
-        (chip ^ "/" ^ flow ^ "/" ^ profile)
-        [ H.command
-            "project.duplicate-profile"
-            "Duplicate Profile…"
-            "copy profile"
-            (Duplicate_profile (Some (chip, flow, profile)))
-        ]))
+let group label children = item ~children label label []
+
+let profile_items ~can_author chip flows =
+  List.map flows ~f:(fun (flow, profiles) ->
+    let destination = chip ^ "/" ^ flow in
+    let children =
+      List.map profiles ~f:(fun profile ->
+        item
+          profile
+          (destination ^ "/" ^ profile)
+          (if can_author
+           then
+             [ H.command
+                 "project.duplicate-profile"
+                 "Duplicate Profile…"
+                 "copy profile"
+                 (Duplicate_profile (Some (chip, flow, profile)))
+             ]
+           else []))
+    in
+    item ~children flow destination [])
 ;;
 
 let local_directory ~root directory =
@@ -41,7 +55,7 @@ let local_directory ~root directory =
   valid
   && Option.value
        (Option.try_with (fun () ->
-          let root = Filename_unix.realpath root in
+  let root = Filename_unix.realpath root in
           let full = Filename_unix.realpath (Filename.concat root directory) in
           (String.equal root full
            || String.is_prefix full ~prefix:(if String.equal root "/" then root else root ^ "/"))
@@ -85,42 +99,116 @@ let catalog
   ?(build_tool = Presentation.Build_tool.Dune)
   ?(browse_directory = fun _ -> [])
   ?(chip_directory = fun _ -> None)
+  ?(fpga_groups = [])
+  ?ip_libraries
+  ?(can_author = true)
   ?share
   ?ip
   ?new_module
   ~libraries
   (asic : Silver_protocol.Asic.Snapshot.t option)
   =
+  let directory_kind dir =
+    let parts = String.split dir ~on:'/' in
+    if List.exists parts ~f:(List.mem [ "test"; "tests"; "testbench"; "testbenches" ] ~equal:String.equal)
+    then `Test
+    else
+      match parts with
+      | [ "ip"; _ ] when Option.is_none ip_libraries -> `Ip
+      | _ -> `Support
+  in
+  let declared dir =
+    List.exists (Option.value ip_libraries ~default:[])
+      ~f:(fun (_, explicit_dir) -> String.equal dir explicit_dir)
+  in
+  let library ~authoring name dir =
+    let commands =
+      if can_author then H.library_authoring_commands ~build_tool dir else []
+    in
+    item
+      name
+      dir
+      (List.filter commands ~f:(fun c ->
+         match authoring with
+         | `Ip -> true
+         | `Module -> String.equal c.id "library.new-module")
+       @ browse_directory dir)
+  in
+  let inferred, tests, support =
+    List.fold_right libraries ~init:([], [], []) ~f:(fun (name, dir) (ips, tests, support) ->
+      if declared dir
+      then ips, tests, support
+      else (
+        match directory_kind dir with
+        | `Ip -> library ~authoring:`Ip name dir :: ips, tests, support
+        | `Test -> ips, library ~authoring:`Module name dir :: tests, support
+        | `Support -> ips, tests, library ~authoring:`Module name dir :: support))
+  in
+  let chips =
+    Option.value_map asic ~default:[] ~f:(fun s ->
+      List.map s.chips ~f:(fun chip ->
+        let active =
+          Option.exists s.chip_target ~f:(fun target -> String.equal target.chip chip.id)
+        in
+        let children =
+          if active
+          then
+            Some (profile_items ~can_author chip.id (List.map s.flows ~f:(fun f -> f.id, f.profiles)))
+          else None
+        in
+        let browse_profiles =
+          if active
+          then []
+          else
+            [ H.command "browser.profiles" "Browse flows and profiles…" "read only"
+                (Browse_chip_profiles chip.id)
+            ]
+        in
+        let authoring =
+          if can_author
+          then [ H.command "project.new-flow" "New Flow…" "new flow" (New_flow (Some chip.id)) ]
+          else []
+        in
+        item
+          ?children
+          ("Chip: " ^ chip.id)
+          chip.id
+          (authoring @ browse_profiles
+           @ Option.value_map (chip_directory chip.id) ~default:[] ~f:browse_directory)))
+  in
+  let fpga =
+    List.map fpga_groups ~f:(fun (label, targets) ->
+      group label
+        (List.map targets ~f:(fun (name, directory, commands) ->
+           item name directory (commands @ browse_directory directory))))
+  in
+  let raw =
+    List.map libraries ~f:(fun (name, dir) ->
+      let authoring =
+        if declared dir || Poly.equal (directory_kind dir) `Ip then `Ip else `Module
+      in
+      library ~authoring name dir)
+  in
+  let group_if_nonempty (label, children) =
+    if List.is_empty children then None else Some (group label children)
+  in
+  let declared_ip =
+    List.map (Option.value ip_libraries ~default:[]) ~f:(fun (name, dir) ->
+      library ~authoring:`Ip name dir)
+  in
   item
     "Project"
     "Project"
-    (Option.to_list ip @ Option.to_list new_module @ Option.to_list share)
-  :: (List.map libraries ~f:(fun (name, dir) ->
-         item ("IP library: " ^ name) dir
-           (H.library_authoring_commands ~build_tool dir @ browse_directory dir))
-      @ Option.value_map asic ~default:[] ~f:(fun s ->
-        List.concat_map s.chips ~f:(fun chip ->
-          let active =
-            Option.exists s.chip_target ~f:(fun target ->
-              String.equal target.chip chip.id)
-          in
-          item
-            ("Chip: " ^ chip.id)
-            chip.id
-            ((H.command "project.new-flow" "New Flow…" "new flow" (New_flow (Some chip.id))
-              :: Option.to_list
-                   (Option.some_if
-                      (not active)
-                      (H.command
-                         "browser.profiles"
-                         "Browse flows and profiles…"
-                         "read only"
-                         (Browse_chip_profiles chip.id))))
-             @ Option.value_map (chip_directory chip.id) ~default:[] ~f:browse_directory)
-          ::
-          (if active
-           then profile_items chip.id (List.map s.flows ~f:(fun f -> f.id, f.profiles))
-           else []))))
+    (Option.to_list ip @ Option.to_list new_module @ Option.to_list share @ browse_directory ".")
+  :: (List.filter_map
+        [ "IP Libraries", declared_ip @ inferred
+        ; "FPGA Targets", fpga
+        ; "ASIC Targets", chips
+        ; "Tests", tests
+        ; "Support", support
+        ]
+        ~f:group_if_nonempty
+      @ [ group "Build System" raw ])
 ;;
 
 type region =
@@ -129,11 +217,16 @@ type region =
 
 type viewport = [ `Follow of int | `Scroll of int ]
 
+type path = unit ref list
+
 type t =
   { lifetime : unit ref
   ; message : string
   ; capture : H.capture
   ; items : item list
+  ; path : path
+  ; global : bool
+  ; previous : t option
   ; region : region
   ; object_index : int
   ; object_top : viewport
@@ -150,6 +243,9 @@ let create capture items =
   ; message = ""
   ; capture
   ; items
+  ; path = []
+  ; global = false
+  ; previous = None
   ; region = Objects
   ; object_index = 0
   ; object_top = `Follow 0
@@ -162,56 +258,166 @@ let create capture items =
   }
 ;;
 
-let objects t =
-  match t.query with
-  | None -> t.items
-  | Some q ->
-    List.filter t.items ~f:(fun i ->
-      String.is_substring
-        (String.lowercase (i.label ^ " " ^ i.destination))
-        ~substring:(String.lowercase q))
+let rec ancestors items = function
+  | [] -> []
+  | key :: rest ->
+    (match List.find items ~f:(fun i -> phys_equal i.key key) with
+     | None -> []
+     | Some i -> i :: ancestors (Option.value i.children ~default:[]) rest)
 ;;
 
-let selected t = List.nth (objects t) t.object_index
+let breadcrumb = List.map ~f:(fun i -> i.label)
 
-let receive_owner t ~chip ~parent = function
+let filter_active t =
+  Option.exists t.query ~f:(fun q -> not (String.is_empty (String.strip q)))
+;;
+
+let entries t =
+  let rec collect parents items =
+    List.concat_map items ~f:(fun i ->
+      let entry = i, parents in
+      entry
+      :: (if t.global
+          then collect (parents @ [ i ]) (Option.value i.children ~default:[])
+          else []))
+  in
+  let parents = ancestors t.items t.path in
+  let items =
+    match List.last parents with
+    | None -> t.items
+    | Some i -> Option.value i.children ~default:[]
+  in
+  let matches =
+    match t.query with
+    | None -> fun _ -> true
+    | Some q ->
+      let query = String.lowercase (String.strip q) in
+      let terms =
+        if t.global
+        then List.filter (String.split query ~on:' ') ~f:(Fn.non String.is_empty)
+        else [ query ]
+      in
+      fun (i, parents) ->
+        let text =
+          (if t.global
+           then String.concat ~sep:" / " (breadcrumb parents @ [ i.label; i.destination ])
+           else i.label ^ " " ^ i.destination)
+          |> String.lowercase
+        in
+        List.for_all terms ~f:(fun substring -> String.is_substring text ~substring)
+  in
+  List.filter (collect parents items) ~f:matches
+;;
+
+let objects t = List.map (entries t) ~f:fst
+let selected_entry t = List.nth (entries t) t.object_index
+let selected t = Option.map (selected_entry t) ~f:fst
+
+let action_owner t =
+  let has_commands i = not (List.is_empty i.commands) in
+  match selected t with
+  | Some i when has_commands i -> Some (i, `Selection)
+  | _ ->
+    List.find (List.rev (ancestors t.items t.path)) ~f:has_commands
+    |> Option.map ~f:(fun owner -> owner, `Ancestor)
+;;
+
+let commands t = Option.value_map (action_owner t) ~default:[] ~f:(fun (i, _) -> i.commands)
+
+let reset_view t ~path ~global ~previous =
+  { t with
+    path
+  ; global
+  ; previous
+  ; region = Objects
+  ; object_index = 0
+  ; object_top = `Follow 0
+  ; command_index = 0
+  ; command_top = `Follow 0
+  ; query = None
+  ; editing = false
+  ; count = 0
+  ; message = ""
+  }
+;;
+
+let finish_filter t = { t with editing = false; count = 0 }
+
+let descend t (item, parents) =
+  let path = List.map (parents @ [ item ]) ~f:(fun i -> i.key) in
+  reset_view t ~path ~global:false ~previous:(Some (finish_filter t))
+;;
+
+let restore t saved =
+  let keep = selected saved in
+  let restored = { saved with items = t.items; message = ""; pasting = t.pasting } in
+  let object_index =
+    Option.bind keep ~f:(fun i ->
+      List.findi (objects restored) ~f:(fun _ current -> phys_equal i.key current.key))
+    |> Option.value_map ~default:restored.object_index ~f:fst
+  in
+  let command_index = restored.command_index in
+  let restored = { restored with object_index } in
+  let command_count = List.length (commands restored) in
+  { restored with command_index = Int.max 0 (Int.min command_index (command_count - 1)) }
+;;
+
+let jump t depth =
+  let path = List.take t.path depth in
+  let rec saved_at = function
+    | None -> None
+    | Some saved ->
+      if not saved.global && List.equal phys_equal saved.path path
+      then Some saved
+      else saved_at saved.previous
+  in
+  match saved_at t.previous with
+  | Some saved -> restore t saved
+  | None ->
+    (* Search can jump directly into a group without visiting its ancestors. *)
+    let rec fresh path =
+      let previous =
+        match List.rev path with
+        | [] -> None
+        | _ :: rest -> Some (fresh (List.rev rest))
+      in
+      reset_view t ~path ~global:false ~previous
+    in
+    fresh path
+;;
+
+let receive_owner t ~chip ~(parent : item) = function
   | Ok (Silver_protocol.Authoring.Response.Owner_described desc) ->
+    let should_open =
+      Option.exists (selected t) ~f:(fun i ->
+        phys_equal i.key parent.key && Option.is_none i.children)
+    in
     let children =
+      let can_author = List.exists parent.commands ~f:(fun c -> String.equal c.id "project.new-flow") in
       profile_items
+        ~can_author
         chip
         (List.map desc.flows ~f:(fun flow -> flow.id, List.map flow.profiles ~f:fst))
     in
-    (* An overlapping click can already have expanded this captured row. *)
-    let items =
-      List.concat_map t.items ~f:(fun i ->
-        if phys_equal i parent
+    let rec update items =
+      List.map items ~f:(fun i ->
+        if phys_equal i.key parent.key && Option.is_none i.children
         then
           { i with
-            commands = List.filter i.commands ~f:(fun c -> not (String.equal c.id "browser.profiles"))
+            children = Some children
+          ; commands = List.filter i.commands ~f:(fun c -> not (String.equal c.id "browser.profiles"))
           }
-          ::
-          (if List.is_empty children
-           then [ item "    No flows advertised" chip [] ]
-           else children)
-        else [ i ])
+        else { i with children = Option.map i.children ~f:update })
     in
-    let keep = selected t in
-    let t = { t with items; message = "" } in
-    let index =
-      Option.bind keep ~f:(fun keep ->
-        List.findi (objects t) ~f:(fun _ i -> phys_equal i keep) |> Option.map ~f:fst)
-    in
-    { t with
-      object_index = Option.value index ~default:t.object_index
-    ; command_index = 0
-    ; command_top = `Follow 0
-    }
+    let updated = restore { t with items = update t.items } t in
+    (match selected_entry updated with
+     | Some entry when should_open ->
+       descend { updated with region = Objects } entry
+     | _ -> updated)
   | Error msg | Ok (Failed { message = msg; _ }) ->
     { t with message = Artifact_view.safe msg }
   | _ -> { t with message = "Unexpected catalog response" }
 ;;
-
-let commands t = Option.value_map (selected t) ~default:[] ~f:(fun i -> i.commands)
 
 let footer_rows ~hints t height =
   if height < 10 then 0 else 1 + Bool.to_int (hints || not (String.is_empty t.message))
@@ -240,14 +446,14 @@ let layout ~hints t (d : Dimensions.t) =
     in
     (n - size) / 2, size
   in
-  let x, width = axis d.width 2 132
-  and y, height = axis d.height 1 38 in
+  let x, width = axis d.width 2 152
+  and y, height = axis d.height 1 44 in
   let bounds : Palette_view.bounds = { x; y; width; height } in
   let g = geometry ~width ~height in
   let width = g.content_width and height = g.content_height in
   let pad = if width >= 20 then 1 else 0 in
   let inner = width - (2 * pad) in
-  let top = if height >= 6 || t.editing then 2 else 1 in
+  let top = if height >= 7 then 3 else if height >= 4 || t.editing then 2 else 1 in
   let footer = footer_rows ~hints t height in
   let room = Int.max 0 (height - top - footer) in
   let object_lines, action_lines =
@@ -305,10 +511,10 @@ type target =
   | Object of int
   | Command of int
   | Back
+  | Crumb of int
   | Filter
+  | Search
   | Focus_region of region
-
-let finish_filter t = { t with editing = false; count = 0 }
 
 let commit t (command : H.command) =
   let command_index =
@@ -320,21 +526,49 @@ let commit t (command : H.command) =
 
 let default_dimensions : Dimensions.t = { width = 80; height = 24 }
 
+let select_object ~hints ~dimensions t i =
+  let top = current_top ~hints t dimensions Objects in
+  let selection =
+    if i = t.object_index
+    then t
+    else
+      { t with object_index = i; command_index = 0; command_top = `Follow 0; message = "" }
+  in
+  reveal ~hints { selection with region = Objects; count = 0 } dimensions Objects ~top
+;;
+
+let enter_object t =
+  match selected_entry t with
+  | Some (({ children = Some _; _ }, _) as entry) -> Stay (descend t entry)
+  | Some _ when not (List.is_empty (commands t)) ->
+    Stay { (finish_filter t) with region = Commands }
+  | _ -> Stay (finish_filter t)
+;;
+
 let choose ?(hints = false) ?(dimensions = default_dimensions) t =
   function
-  | Back -> Close
-  | Filter -> Stay { t with editing = true; region = Objects; count = 0 }
+  | Back -> Option.value_map t.previous ~default:Close ~f:(fun saved -> Stay (restore t saved))
+  | Crumb depth -> Stay (jump t depth)
+  | Filter -> Stay { t with editing = true; region = Objects; count = 0; message = "" }
+  | Search ->
+    let t =
+      if t.global
+      then t
+      else reset_view t ~path:[] ~global:true ~previous:(Some (finish_filter t))
+    in
+    Stay { t with editing = true; region = Objects; count = 0; message = "" }
   | Focus_region region -> Stay { (finish_filter t) with region }
   | Object i ->
-    let top = current_top ~hints t dimensions Objects in
-    let selection =
-      if i = t.object_index
-      then t
-      else { t with object_index = i; command_index = 0; command_top = `Follow 0 }
-    in
-    Stay (reveal ~hints { (finish_filter selection) with region = Objects } dimensions Objects ~top)
+    let t = select_object ~hints ~dimensions (finish_filter t) i in
+    (match selected_entry t with
+     | Some (({ children = Some _; _ }, _) as entry) -> Stay (descend t entry)
+     | _ -> Stay t)
   | Command i ->
-    Option.value_map (List.nth (commands t) i) ~default:(Stay t) ~f:(fun c -> Invoke c)
+    (match List.nth (commands t) i with
+     | Some ({ unavailable = Some message; _ } as command) ->
+       Stay { (commit t command) with message = Artifact_view.safe message }
+     | Some c -> Invoke c
+     | None -> Stay t)
 ;;
 
 let input ?(hints = false) ?(dimensions = default_dimensions) t (key : H.input) =
@@ -342,7 +576,8 @@ let input ?(hints = false) ?(dimensions = default_dimensions) t (key : H.input) 
   let move delta =
     let next n len = Int.max 0 (Int.min (len - 1) (n + (delta * Int.max 1 t.count))) in
     match t.region with
-    | Objects -> choose t (Object (next t.object_index (List.length (objects t))))
+    | Objects ->
+      Stay (select_object ~hints ~dimensions t (next t.object_index (List.length (objects t))))
     | Commands ->
       let top = current_top ~hints t dimensions Commands in
       let t =
@@ -364,8 +599,9 @@ let input ?(hints = false) ?(dimensions = default_dimensions) t (key : H.input) 
       ; object_index = 0
       ; object_top = `Follow 0
       ; command_index = 0
-      ; command_top = `Follow 0
-      ; count = 0
+        ; command_top = `Follow 0
+        ; count = 0
+        ; message = ""
       }
   in
   let append q text =
@@ -375,9 +611,11 @@ let input ?(hints = false) ?(dimensions = default_dimensions) t (key : H.input) 
   match key, edit with
   | Paste_start, _ -> Stay { t with pasting = true }
   | Paste_end, _ -> Stay { t with pasting = false }
+  | Character c, Some q when t.pasting -> append q (String.of_char c)
+  | Text s, Some q when t.pasting -> append q s
   | _, _ when t.pasting -> Stay t
   | Escape, Some _ -> Stay (finish_filter t)
-  | Escape, None -> Close
+  | (Escape | Backspace | Character 'h'), None -> choose t Back
   | (Focus | Focus_previous), _ ->
     choose
       t
@@ -385,7 +623,7 @@ let input ?(hints = false) ?(dimensions = default_dimensions) t (key : H.input) 
          (match t.region with
           | Objects -> Commands
           | Commands -> Objects))
-  | Enter, _ when Poly.equal t.region Objects -> choose t (Focus_region Commands)
+  | Enter, _ when Poly.equal t.region Objects -> enter_object t
   | Enter, _ -> choose t (Command t.command_index)
   | Character c, Some q when Poly.equal t.region Objects -> append q (String.of_char c)
   | Text s, Some q when Poly.equal t.region Objects -> append q s
@@ -395,6 +633,8 @@ let input ?(hints = false) ?(dimensions = default_dimensions) t (key : H.input) 
   | Scroll_up, None -> scroll (-1)
   | Scroll_down, None -> scroll 1
   | Character '/', _ -> choose t Filter
+  | Character '?', _ -> choose t Search
+  | Character 'l', None when Poly.equal t.region Objects -> enter_object t
   | Character ('0' .. '9' as ch), _ ->
     Stay { t with count = Int.min 9999 ((10 * t.count) + Char.to_int ch - 48) }
   | Character (('g' | 'G') as ch), _ ->
@@ -428,27 +668,61 @@ let page ?(hints = false) t d =
   in
   let height = g.content_height in
   let cell col row width role ?target text = { col; row; width; role; target; text } in
-  let back = if inner >= 44 then "[Back to inspection]" else "[Back]" in
+  let text_width text = View.width (View.text text) in
+  let back =
+    if Option.is_none t.previous && inner >= 44 then "[Back to inspection]" else "[Back]"
+  in
   let bw = Int.min inner (String.length back) in
   let chrome =
     [ cell pad 0 (Int.max 0 (inner - bw - 1)) Heading "Manage This Project"
     ; cell (pad + inner - bw) 0 bw Foreground ~target:Back back
     ]
   in
-  let filter =
-    let prefix = "Filter: " in
+  let crumbs =
+    let row = 1 in
+    if t.global
+    then [ cell pad row inner Heading "Project-wide results" ]
+    else (
+      let labels = "Project" :: breadcrumb (ancestors t.items t.path) in
+      let rec build ~remaining ~col ~depth = function
+        | [] -> []
+        | [ current ] -> [ cell col row remaining Heading current ]
+        | label :: rest ->
+          let width = Int.min (text_width label) (Int.max 0 (remaining / 2 - 3)) in
+          if width = 0
+          then build ~remaining ~col ~depth:(depth + 1) rest
+          else
+            let label = Host_view.fit_label ~width label in
+            cell col row width Foreground ~target:(Crumb depth) label
+            :: cell (col + width) row 3 Muted " › "
+            :: build
+                 ~remaining:(remaining - width - 3)
+                 ~col:(col + width + 3)
+                 ~depth:(depth + 1)
+                 rest
+      in
+      build ~remaining:inner ~col:pad ~depth:0 labels)
+  in
+  let filters =
+    let row = top - 1 in
+    let search = if hints then "[? search project]" else "[Search project]" in
+    let search_width = if not t.global && inner >= 28 then text_width search else 0 in
+    let available = inner - search_width - Bool.to_int (search_width > 0) in
+    let prefix = if t.global then "Search: " else "Filter: " in
     let q = Option.value t.query ~default:"" in
     let text =
       if t.editing
-      then prefix ^ Host_view.fit_label ~width:(Int.max 0 (inner - 9)) q ^ "▏"
+      then prefix ^ Host_view.fit_label ~width:(Int.max 0 (available - String.length prefix - 1)) q ^ "▏"
       else if String.is_empty q
-      then (if hints then "[/ filter]" else "[Filter]")
+      then (if t.global then "[Search project]" else if hints then "[/ filter]" else "[Filter]")
       else prefix ^ q
     in
-    let width = if t.editing then inner else Int.min inner (View.width (View.text text)) in
-    cell pad 1 width (if t.editing then Heading else Foreground) ~target:Filter text
+    let width = if t.editing then available else Int.min available (text_width text) in
+    [ cell pad row width (if t.editing then Heading else Foreground) ~target:Filter text
+    ; cell (pad + inner - search_width) row search_width Foreground ~target:Search search
+    ]
   in
-  let objs = objects t
+  let objs = entries t
   and cmds = commands t in
   let pane r col row width lines index offset label items describe =
     let capacity = Int.max 0 (lines - 1) in
@@ -468,7 +742,9 @@ let page ?(hints = false) t d =
             (row + 1)
             width
             Muted
-            (if Poly.equal r Objects then "  (no match)" else "  (no actions)")
+            (if Poly.equal r Commands
+             then "  (no actions)"
+             else if filter_active t then "  (no match)" else "  (empty)")
         ]
       else
         List.take (List.drop items offset) capacity
@@ -496,13 +772,30 @@ let page ?(hints = false) t d =
       :: rows
   in
   let objects col row width lines =
-    pane Objects col row width lines t.object_index t.object_top "Objects" objs (fun i o ->
-      o.label, Object i)
+    pane Objects col row width lines t.object_index t.object_top "Objects" objs
+      (fun i (o, parents) ->
+        let marker = if Option.is_some o.children then " ›" else "" in
+        let context =
+          if t.global && not (List.is_empty parents)
+          then " · " ^ String.concat ~sep:" › " (breadcrumb parents)
+          else ""
+        in
+        o.label ^ marker ^ context, Object i)
   and actions col row width lines =
-    pane Commands col row width lines t.command_index t.command_top "Actions" cmds (fun i c ->
-      ( String.substr_index c.H.title ~pattern:" · "
-        |> Option.value_map ~default:c.title ~f:(String.prefix c.title)
-      , Command i ))
+    let owner = action_owner t in
+    let label =
+      match owner with
+      | Some (i, `Ancestor) -> "Actions · " ^ i.label
+      | _ -> "Actions"
+    in
+    pane Commands col row width lines t.command_index t.command_top label cmds (fun i c ->
+      let title =
+        Option.value_map owner ~default:c.H.title ~f:(fun (item, _) ->
+          String.chop_suffix c.title ~suffix:(" · " ^ item.destination)
+          |> Option.value ~default:c.title)
+      in
+      let title = Artifact_view.safe title in
+      (if Option.is_some c.unavailable then "× " ^ title else title), Command i)
   in
   let body =
     if inner >= 96
@@ -518,29 +811,36 @@ let page ?(hints = false) t d =
     if footer = 0
     then []
     else
+      let scope, destination =
+        match List.nth objs t.object_index with
+        | Some (i, _) -> "For: ", i.destination
+        | None when filter_active t -> "For: ", "(no match)"
+        | None ->
+          "In: ",
+          Option.value_map (List.last (ancestors t.items t.path)) ~default:"Project"
+            ~f:(fun i -> i.label)
+      in
       [ cell
           pad
-           (height - footer)
+          (height - footer)
           inner
           Muted
-          ("For: "
-           ^ Option.value_map (selected t) ~default:"(no match)" ~f:(fun i ->
-             Host_view.fit_label ~width:(Int.max 0 (inner - 5)) i.destination))
-       ]
+          (scope ^ Host_view.fit_label ~width:(Int.max 0 (inner - String.length scope)) destination)
+      ]
       @ (if footer = 2
          then
            [ cell pad (height - 1) inner Muted
                (if not (String.is_empty t.message)
                 then t.message
                 else if t.editing
-                then "Type to filter · Tab actions · Esc finish filter"
-                 else "Tab switch pane · j/k move · Ctrl-y/e scroll · Enter select · Esc back")
+                 then "Type to narrow results · Tab actions · Esc finish editing"
+                 else "Tab switch pane · j/k move · Enter open/select · Esc back · ? search project")
            ]
          else [])
   in
   ( bounds
    , List.filter_map
-       (chrome @ (if top = 2 then [ filter ] else []) @ body @ foot)
+        (chrome @ (if top = 3 then crumbs else []) @ (if top >= 2 then filters else []) @ body @ foot)
        ~f:(fun c ->
          Option.some_if (c.row < height && c.width > 0)
            { c with col = c.col + g.border; row = c.row + g.border }) )
@@ -607,7 +907,7 @@ let render ?(hints = false) t appearance d background =
         match role, target with
         | Heading, Some (Focus_region _) -> Attr.bold :: attrs accent surface
         | Heading, _ -> Attr.bold :: paper
-        | Muted, _ | _, Some (Back | Filter) -> attrs secondary surface
+        | Muted, _ | _, Some (Back | Crumb _ | Filter | Search) -> attrs secondary surface
         | _ -> paper
       in
       View.text ~attrs:style c.text, paper
@@ -642,13 +942,13 @@ module%test Permanent_project_window = struct
     let actions =
       catalog ~browse_directory:browse ~libraries:[ "local", "." ] None
       |> List.last_exn
+      |> fun group -> Option.value_exn group.children |> List.hd_exn
       |> fun item -> item.commands
     in
-    let authoring = H.library_authoring_commands "." in
     assert (
       List.equal String.equal
         (List.map actions ~f:(fun c -> c.id))
-        (List.map authoring ~f:(fun c -> c.id) @ [ "browser.files" ]));
+        [ "library.new-module"; "browser.files" ]);
     (match (List.last_exn actions).action with
      | Browse_files (id, ".") -> assert (Silver_protocol.Project_id.equal project id)
      | _ -> assert false);
@@ -687,6 +987,139 @@ module%test Permanent_project_window = struct
   let stay = function
     | Stay t -> t
     | _ -> assert false
+  ;;
+
+  let labels t = List.map (objects t) ~f:(fun i -> i.label)
+  let key t key = stay (input t key)
+  let keys t inputs = List.fold inputs ~init:t ~f:key
+
+  let select t label =
+    let index =
+      List.findi (objects t) ~f:(fun _ i -> String.equal i.label label) |> Option.value_exn |> fst
+    in
+    select_object ~hints:false ~dimensions:default_dimensions t index
+  ;;
+
+  let open_group t label = stay (enter_object (select t label))
+
+  let%test_unit "semantics distinguish explicit IP, test and support from raw libraries" =
+    let libraries =
+      [ "net.mii", "ip/mii"; "net.test", "ip/mii/test"; "net.cli", "fpga/cli"
+      ; "net.helper", "ip/helper"; "net.vendor", "vendor/ip/mii"
+      ]
+    in
+    let root = create state.capture (catalog ~ip_libraries:[ "mii", "ip/mii" ] ~libraries None) in
+    assert (Poly.equal (labels root) [ "Project"; "IP Libraries"; "Tests"; "Support"; "Build System" ]);
+    let ips = open_group root "IP Libraries" in
+    assert (Poly.equal (labels ips) [ "mii" ]);
+    assert (List.exists (commands ips) ~f:(fun c -> String.equal c.id "library.new-chip"));
+    assert (Poly.equal (labels (open_group root "Tests")) [ "net.test" ]);
+    let support = open_group root "Support" in
+    assert (Poly.equal (labels support) [ "net.cli"; "net.helper"; "net.vendor" ]);
+    assert (List.for_all (commands support) ~f:(fun c -> not (String.equal c.id "library.new-chip")));
+    assert (Poly.equal (labels (open_group root "Build System")) (List.map libraries ~f:fst));
+    let fallback = create state.capture (catalog ~build_tool:Bazel ~libraries None) in
+    let bazel = open_group fallback "IP Libraries" in
+    assert (Poly.equal (labels bazel) [ "net.mii"; "net.helper" ]);
+    (match (List.hd_exn (commands bazel)).action with
+     | Name_starter (Bluespec_module_in "ip/mii") -> ()
+     | _ -> assert false);
+    let read_only =
+      create state.capture (catalog ~ip_libraries:[] ~can_author:false ~libraries None)
+    in
+    assert (not (List.mem (labels read_only) "IP Libraries" ~equal:String.equal));
+    assert (List.is_empty (commands (open_group read_only "Build System")))
+  ;;
+
+  let%test_unit "FPGA targets stay within their groups and search returns to its origin" =
+    let launch = H.command "image.rtl" "Generate RTL" "" H.Manage_project in
+    let synth = H.command "ooc.synth" "Synthesize" "" H.Manage_project in
+    let unavailable =
+      H.command ~unavailable:"Preview only" "other.rtl" "Generate RTL" "" H.Manage_project
+    in
+    let fpga_groups =
+      [ "Arty A7", [ "eth", "fpga/arty", [ launch ]; "loopback", "fpga/arty", [] ]
+      ; "Other Board", [ "eth", "fpga/other", [ unavailable ] ]
+      ; "Out-of-context Synthesis", [ "crc", "ip/mii", [ synth ] ]
+      ]
+    in
+    let root = create state.capture (catalog ~fpga_groups ~libraries:[] None) in
+    let targets = open_group root "FPGA Targets" in
+    let d : Dimensions.t = { width = 82; height = 25 } in
+    let click t text =
+      let bounds, cells = page t d in
+      let c = List.find_exn cells ~f:(fun c -> String.is_substring c.text ~substring:text) in
+      let target = hit t d ~x:(bounds.x + c.col) ~y:(bounds.y + c.row) |> Option.value_exn in
+      stay (choose ~dimensions:d t target)
+    in
+    let board = click targets "Arty A7" in
+    assert (Poly.equal (labels board) [ "eth"; "loopback" ]);
+    let actions = key board Enter in
+    (match input actions Enter with
+     | Invoke command -> assert (phys_equal command launch)
+     | _ -> assert false);
+    let filtered = keys board [ Character '/'; Text "LOOP"; Escape ] in
+    assert (Poly.equal (labels filtered) [ "loopback" ]);
+    let results = keys filtered [ Character '?'; Text "eth"; Escape ] in
+    let parents = List.map (entries results) ~f:(fun (_, parents) -> List.last_exn parents) in
+    assert (Poly.equal (breadcrumb parents) [ "Arty A7"; "Other Board" ]);
+    let narrowed =
+      keys results [ Character '?'; Paste_start; Text " Other"; Enter; Paste_end; Escape ]
+    in
+    assert (Poly.equal (labels narrowed) [ "eth" ]);
+    let blocked = stay (choose narrowed (Command 0)) in
+    assert (String.equal blocked.message "Preview only");
+    let restored = key blocked Escape in
+    assert (Poly.equal (labels restored) [ "loopback" ]);
+    assert (Poly.equal (restored.query) (Some "LOOP"));
+    let out_of_context = keys restored [ Character '?'; Text "out-of-context"; Enter ] in
+    assert (Poly.equal (labels out_of_context) [ "crc" ]);
+    assert (phys_equal (List.hd_exn (commands out_of_context)) synth);
+    let jumped = click out_of_context "FPGA Targets" in
+    assert (Poly.equal (labels jumped) (List.map fpga_groups ~f:fst));
+    let bounds, _ = page root { width = 240; height = 90 } in
+    assert (bounds.width = 152 && bounds.height = 44 && bounds.x = 44 && bounds.y = 23)
+  ;;
+
+  let%test_unit "reading an inactive chip preserves its identity and groups owner-specific profiles" =
+    let chip id : Silver_protocol.Asic.Chip.t =
+      { id; label = id; default_variant = "default"; variants = [] }
+    in
+    let asic =
+      { Asic_snapshot_fixture.snapshot with
+        chips = [ chip "active"; chip "inactive" ]
+      ; chip_target = Some { chip = "active"; variant = "default" }
+      ; flows = [ { id = "standard"; profiles = [ "balanced" ]; default_profile = "balanced"
+                  ; fresh_stage_endpoints = [] } ]
+      }
+    in
+    let root = create state.capture (catalog ~libraries:[] (Some asic)) in
+    let chips = open_group root "ASIC Targets" in
+    assert (Poly.equal (labels (open_group (open_group chips "Chip: active") "standard")) [ "balanced" ]);
+    let inactive = select chips "Chip: inactive" in
+    let parent = Option.value_exn (selected inactive) in
+    let reply =
+      Ok (Silver_protocol.Authoring.Response.Owner_described
+            { recipes = []; endpoints = []
+            ; flows = [ { id = "timing"; profiles = [ "tuned", [] ]; parameters = [] } ] })
+    in
+    let flows = receive_owner inactive ~chip:"inactive" ~parent reply in
+    let profiles = open_group flows "timing" in
+    let action =
+      match choose profiles (Command 0) with
+      | Invoke c -> c
+      | _ -> assert false
+    in
+    (match action.action with
+     | Duplicate_profile (Some ("inactive", "timing", "tuned")) -> ()
+     | _ -> assert false);
+    let backed = keys (commit profiles action) [ Escape; Escape ] in
+    assert (String.equal (Option.value_exn (selected backed)).label "Chip: inactive");
+    let repeated = receive_owner backed ~chip:"inactive" ~parent reply in
+    assert (Poly.equal (labels repeated) [ "Chip: active"; "Chip: inactive" ]);
+    let moved = receive_owner chips ~chip:"inactive" ~parent reply in
+    assert (String.equal (Option.value_exn (selected moved)).label "Chip: active");
+    assert (Poly.equal (labels (open_group moved "Chip: inactive")) [ "timing" ])
   ;;
 
   let%test_unit "selected object label uses the theme ink and selection surface" =

@@ -217,6 +217,7 @@ third falling back to flops.
 
 - [Project workflows](docs/project_workflows.md): opening, creating, editing,
   sharing, and attaching to a daemon.
+- [FPGA projects](docs/fpga_projects.md): browse targets and inspect retained runs.
 - [Testing workspace](docs/testing_workspace.md) and the
   [Cyclesim counter](examples/cyclesim_counter/README.md): simulation without
   ASIC tools.

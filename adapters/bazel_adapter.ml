@@ -8,6 +8,7 @@ let action_invocation (manifest : Manifest.t) ~root ~environment action
   let command, label =
     match action with
     | V1.Dune_action.Build -> "build", manifest.build_label
+    | Run_fpga _ -> invalid_arg "FPGA targets require Dune"
     | Test -> "test", manifest.test_label
   in
   let argv = Dune_adapter.command_prefix environment @ [ "bazel"; command; label ] in

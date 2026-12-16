@@ -1,4 +1,10 @@
 (test
+ (name test_fpga)
+ (modules test_fpga)
+ (libraries core core_unix silver_backend silver_adapters silver_protocol)
+ (preprocess (pps ppx_jane)))
+
+(test
  (name test_artifact_file)
  (modules test_artifact_file)
  (libraries core core_unix cryptokit silver_backend)

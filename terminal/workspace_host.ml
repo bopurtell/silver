@@ -113,6 +113,17 @@ type action =
   | Editor_open of Editor_location.Location.t
   | Module_jump of Silver_backend.Module_jump.Offer.t
   | Browse_chip_profiles of string
+  | Launch_fpga of V1.Fpga_action.t
+  | Review_fpga of V1.Fpga_action.t
+  | Open_fpga of Fpga_workspace.target option
+  | Open_asic_context
+  | Fpga_input of Fpga_workspace.pane * Fpga_workspace.input
+  | Fpga_profile of Fpga_workspace.target * string
+  | Fpga_through of Fpga_workspace.target * V1.Fpga_action.Stage.t
+  | Fpga_history of (V1.Fpga_action.Kind.t * string) option
+  | Fpga_details of string
+  | Fpga_preview of string * string option
+  | Fpga_summary of string list
   | Browse_files of Project_id.t * string
   | Setup_project
   | Setup_asic
@@ -191,6 +202,8 @@ type action =
   | Request_workspace_rename
   | Submit_workspace_rename of string * workspace_rename
   | Close_workspace of W.Workspace_id.t
+  | Apply_fpga_workspace_defaults
+  | Restore_fpga_overview
   | Reopen_workspace of W.Workspace_id.t
   | Local_headers
   | Set_presentation of W.Tile_id.t * T.overrides
@@ -283,6 +296,7 @@ type argument =
   | Starter_wait of unit ref
   | Starter_preview of Authoring.Preview.t * starter
   | Starter_result of string list * string option
+  | Fpga_text of string list
   | Workload_path
   | Workload_bundle of bool * Workloads_view.capture_token
   | Acceptance of Run_ref.t * string * string
@@ -3149,6 +3163,7 @@ let asic_cancel_commands ?(include_producers = true) (snapshot : Asic.Snapshot.t
 
 let project_scoped_kind kind =
   Testing_workspace.is_pane kind
+  || Fpga_workspace.is_pane kind
   || P.Waveforms.is_pane kind
   || editor_kind kind
   || List.mem
@@ -3390,6 +3405,13 @@ let enter_workspace t =
   | None -> { t with prefix = 0 }
 ;;
 
+let builtin_display (definition : P.Definition.t) =
+  match definition.id with
+  | "fpga-overview" -> definition.name ^ " (Image)"
+  | "fpga-ip-overview" -> definition.name ^ " (IP)"
+  | _ -> definition.name
+;;
+
 let restore_commands (workspace : W.Arrangement.t) =
   let make ?unavailable id title action =
     command ?unavailable id title "restore default preset layout hide extras fit" action
@@ -3397,7 +3419,7 @@ let restore_commands (workspace : W.Arrangement.t) =
   List.map P.Presets.all ~f:(fun d ->
     make
       ("workspace.restore-default-layout." ^ d.P.Definition.id)
-      ("Restore default layout: " ^ d.name ^ " (hide extras)")
+       ("Restore default layout: " ^ builtin_display d ^ " (hide extras)")
       (Restore_default_layout (workspace.id, d)))
   @ [ make
         ?unavailable:
@@ -3437,7 +3459,7 @@ let%test_unit "restore commands capture named definitions and stable current pre
     assert (
       String.equal
         command.title
-        ("Restore default layout: " ^ definition.name ^ " (hide extras)"));
+         ("Restore default layout: " ^ builtin_display definition ^ " (hide extras)"));
     match command.action with
     | Restore_default_layout (id, captured) ->
       assert (W.Workspace_id.equal id workspace.id);
@@ -4557,7 +4579,7 @@ let catalog
     @ List.map P.Presets.all ~f:(fun d ->
       mutation
         ("workspace.create-builtin." ^ d.P.Definition.id)
-        ("Create built-in workspace: " ^ d.name)
+         ("Create built-in workspace: " ^ builtin_display d)
         (W.Mutation.Instantiate_template
            { window = w.window
            ; template = (P.Presets.builtins d.id |> Or_error.ok_exn).template
@@ -4606,11 +4628,11 @@ let catalog
     @ List.concat_map P.Presets.all ~f:(fun d ->
       [ mutation
           ("workspace.apply-preset." ^ d.P.Definition.id)
-          ("Apply preset: " ^ d.name ^ " (add missing tiles)")
+           ("Apply preset: " ^ builtin_display d ^ " (add missing tiles)")
           (P.Definition.apply d ~workspace:w.id)
       ; mutation
           ("workspace.reset-arrangement." ^ d.id)
-          ("Reset arrangement: " ^ d.name ^ " (preserve extras and pins)")
+           ("Reset arrangement: " ^ builtin_display d ^ " (preserve extras and pins)")
           (P.Definition.reset d ~workspace:w.id)
       ])
     @ Option.value_map (definition w) ~default:[] ~f:(fun d ->
@@ -4652,7 +4674,14 @@ let catalog
         ; "resources"
         ; "resource-detail"
         ; "workloads"
-        ; "resource-summary"
+         ; "resource-summary"
+         ; "fpga-target"
+         ; "fpga-runs"
+         ; "fpga-stages"
+         ; "fpga-timing"
+         ; "fpga-resources"
+         ; "fpga-artifacts"
+         ; "fpga-log"
         ; "asic"
         ; "project"
         ; "navigation"
@@ -5410,7 +5439,7 @@ let stock_workspace_palette_aliases t commands =
     let targets =
       (* Only the canonical Editor hosts Cobalt, even if another tab shares its preset. *)
       ("ed", editor_workspace)
-      :: List.map
+       :: List.map
            [ "te", "testing"
            ; "ti", "timing"
            ; "ov", "overview"
@@ -5418,7 +5447,7 @@ let stock_workspace_palette_aliases t commands =
            ; "re", "resources"
            ; "wo", "workloads"
            ]
-           ~f:(fun (query, preset) -> query, fun w -> has_preset w preset)
+            ~f:(fun (query, preset) -> query, fun w -> has_preset w preset)
     in
     List.filter_map targets ~f:(fun (query, is_target) ->
       List.find_map destinations ~f:(fun w ->
@@ -5438,7 +5467,14 @@ let global_palette_commands t commands =
   (* Reserved global intents take precedence over provider endpoint names, even
      when the intended launch command is absent. A workspace alias is reserved
      only if its destination exists. Don't change the scoped catalogs. *)
-  let aliases = global_palette_aliases @ stock_workspace_palette_aliases t commands in
+  let aliases =
+    let project = List.concat_map commands ~f:(fun c ->
+      List.map c.exact_queries ~f:(fun query -> query, c.id))
+    in
+    project @ global_palette_aliases
+    @ List.filter (stock_workspace_palette_aliases t commands) ~f:(fun (query, _) ->
+      not (List.Assoc.mem project query ~equal:String.equal))
+  in
   let reserved = List.map aliases ~f:fst in
   let fallbacks =
     [ ( "asic.launch"
@@ -6373,7 +6409,10 @@ let project_menu_rows commands =
     ; "Author in this project", "project.duplicate-profile", "Duplicate Profile…"
     ; "Select or browse", "project.run-flow", "Run Flow…"
     ; "Select or browse", "asic.pick-chip", "Select Launch Target…"
-    ; "Select or browse", "project.manage", "Manage This Project…"
+     ; "Select or browse", "project.manage", "Manage This Project…"
+     ; "Select or browse", "fpga.open", "Open FPGA Overview"
+     ; "Select or browse", "fpga.choose-target", "Choose hardware target…"
+    ; "Select or browse", "fpga.workspace-defaults", "Apply FPGA workspace defaults"
     ]
     ~f:(fun (group, id, label) ->
       List.find commands ~f:(fun c -> String.equal c.id id)
@@ -6761,13 +6800,13 @@ let input ?(menu_height = 24) ?palette_capacity t event ~commands : t * effect =
          | Some (Starter_preview (preview, _)), (Character 'a' | Enter | Escape) ->
           let decision = if Poly.equal event Escape then `Cancel else `Apply in
           { t with palette = None }, Execute (p.capture, Finish_starter (decision, preview))
-        | Some (Starter_preview _ | Starter_result _), (Next | Focus | Previous | Focus_previous) ->
+         | Some (Starter_preview _ | Starter_result _ | Fpga_text _), (Next | Focus | Previous | Focus_previous) ->
           let delta = match event with Next | Focus -> 1 | _ -> -1 in
           { t with palette = Some { p with index = Int.max 0 (p.index + delta) } }, No_effect
-        | Some (Starter_wait _ | Starter_result _), Escape ->
+         | Some (Starter_wait _ | Starter_result _ | Fpga_text _), Escape ->
           { t with palette = None }, No_effect
-        | Some (Starter_result _), Enter -> { t with palette = None }, No_effect
-        | Some (Starter_wait _ | Starter_preview _ | Starter_result _), _ -> t, No_effect
+         | Some (Starter_result _ | Fpga_text _), Enter -> { t with palette = None }, No_effect
+         | Some (Starter_wait _ | Starter_preview _ | Starter_result _ | Fpga_text _), _ -> t, No_effect
         | _, _ -> match event with
         | Clear_filter -> { t with palette = Some (palette_query p "") }, No_effect
         | Escape -> { t with palette = None; prefix = 0 }, No_effect
@@ -6777,7 +6816,7 @@ let input ?(menu_height = 24) ?palette_capacity t event ~commands : t * effect =
                    ( Finalization_attempt _
                     | Resource_path _
                     | Editor_file _
-                     | Design_executable | Flow_field _ | Starter_name _ | Chip_directory | Chip_mapping _ | Module_directory _ | Starter_wait _ | Starter_preview _ | Starter_result _
+                     | Design_executable | Flow_field _ | Starter_name _ | Chip_directory | Chip_mapping _ | Module_directory _ | Starter_wait _ | Starter_preview _ | Starter_result _ | Fpga_text _
                    | Workload_path
                    | Workload_bundle _
                    | Acceptance _
@@ -6835,7 +6874,7 @@ let input ?(menu_height = 24) ?palette_capacity t event ~commands : t * effect =
                       ( Finalization_attempt _
                        | Resource_path _
                        | Editor_file _
-                         | Design_executable | Flow_field _ | Starter_name _ | Chip_directory | Chip_mapping _ | Module_directory _ | Starter_wait _ | Starter_preview _ | Starter_result _
+                         | Design_executable | Flow_field _ | Starter_name _ | Chip_directory | Chip_mapping _ | Module_directory _ | Starter_wait _ | Starter_preview _ | Starter_result _ | Fpga_text _
                       | Workload_path
                       | Workload_bundle _
                       | Acceptance _
@@ -6857,7 +6896,7 @@ let input ?(menu_height = 24) ?palette_capacity t event ~commands : t * effect =
                  | Resource_path bundle -> Resource_import_path (bundle, p.query)
                  | Editor_file project ->
                    Editor_open (Editor_location.parse ~project p.query |> Or_error.ok_exn)
-                     | Delete_workspace_confirmation _ | Rename_workspace_name _ | Theme_picker _ | Starter_wait _ | Starter_preview _ | Starter_result _
+                     | Delete_workspace_confirmation _ | Rename_workspace_name _ | Theme_picker _ | Starter_wait _ | Starter_preview _ | Starter_result _ | Fpga_text _
                    | Catalog_configuration _ -> assert false
                   | Starter_name starter -> Preview_starter (starter, p.query)
                   | Flow_field field -> Flow_step (Flow_authoring.accept field p.query)
@@ -6943,7 +6982,33 @@ let input ?(menu_height = 24) ?palette_capacity t event ~commands : t * effect =
               set_local t id { l with filter = ""; scroll = 0 })
           in
           { t with prefix = 0 }, No_effect
-        | Character ' ', _ -> { t with prefix = 1 }, No_effect
+         | Character ' ', _ -> { t with prefix = 1 }, No_effect
+         | ( (Enter | Next | Previous | Scroll_up | Scroll_down
+             | Character ('j' | 'k' | '[' | ']' | 't' | 'p' | 's' | 'r' | 'f' | 'b' | 'c' | 'x' | 'd'))
+           , 0 )
+           when Option.exists (focused t) ~f:(fun tile -> Fpga_workspace.is_pane tile.kind) ->
+           let pane = Fpga_workspace.pane (Option.value_exn (focused t)).kind |> Option.value_exn in
+           let input : Fpga_workspace.input =
+             match event with
+             | Enter -> Open
+             | Character 't' -> Pick_target
+             | Character 'p' when Fpga_workspace.equal_pane pane Runs -> Pin
+             | Character 'p' -> Pick_profile
+             | Character 's' -> Pick_through
+             | Character 'r' -> Review_launch
+             | Character 'f' -> Follow
+             | Character 'b' -> Set_baseline
+             | Character 'c' -> Compare
+             | Character 'x' -> Continue
+             | Character 'd' -> Details
+             | Character '[' | Scroll_up -> Scroll (-5)
+             | Character ']' | Scroll_down -> Scroll 5
+             | Character 'k' | Previous -> Move (-1)
+             | _ -> Move 1
+           in
+           (match capture t with
+            | Some capture -> t, Execute (capture, Fpga_input (pane, input))
+            | None -> t, No_effect)
         | Enter, 0
           when Option.exists (focused t) ~f:(fun tile ->
                  String.equal tile.kind "resource-summary") ->

@@ -58,7 +58,8 @@
   text_edit
   text_edit_test
    palette_view
-   project_browser
+  project_browser
+  fpga_workspace
   host_view
   editor_location
   evidence_session_test
@@ -222,6 +223,21 @@
 (alias
  (name runtest)
  (deps (alias test-editor-pty)))
+
+(rule
+ (alias test-fpga-pty)
+ (deps (sandbox always) test_fpga_pty.py test_checklist_defaults_pty.py
+        ../test/support/__init__.py ../test/support/screen.py ../test/support/terminal.py
+        ../backend/test/asic/production_flow_list.json ../backend/test/fresh_provider.py
+        ../scripts/fixtures/unified_fresh_prefix.py)
+ (action
+  (progn
+   (run python3 -B %{dep:test_fpga_pty.py} %{exe:main.exe} %{dep:workspaces/stock.sexp})
+   (run python3 -B %{dep:test_primary_fpga_overview_pty.py} %{exe:main.exe}))))
+
+(alias
+ (name runtest)
+ (deps (alias test-fpga-pty)))
 
 (rule
  (alias test-browse-files-pty)

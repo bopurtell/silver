@@ -127,6 +127,12 @@ let submit_job t request =
     request
 ;;
 
+let fpga_read t request =
+  post t ~path:V1.Fpga_read.rpc_path
+    ~sexp_of_request:V1.Fpga_read.Request.sexp_of_t
+    ~response_of_sexp:V1.Fpga_read.Response.t_of_sexp request
+;;
+
 let refresh_integration t request =
   post
     t

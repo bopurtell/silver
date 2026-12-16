@@ -247,38 +247,17 @@ def scrolled_project(t):
     send(t, UP)
     screen = page("reverse-stays-put", 4, launch)
     click(t, screen, manage)
-    t.capture("scroll-browser-open", ["Back to inspection", "Objects", "Actions", "fifo-flow"])
-
-    objects = ("Project", "Chip: " + FIFO[0], "fifo-flow", "balanced", FIFO[2],
-               "Chip: " + MEM[0])
-
-    def browser(name, top, selected, destination):
-        # The Project row now has two actions; the stacked layout gives it
-        # one more Actions line and one fewer Objects line at this height.
-        capacity = 3 if destination == "Project" else 4
-        screen = list_page(t, "scroll-browser-" + name, objects[top:top + capacity], selected,
-                           heading="Objects", end="Actions")
-        assert "For: " + destination in screen, screen
-        if destination == "Project":
-            assert "Share with Cobalt…" in screen, screen
-        return screen
-
-    browser("initial", 0, "Project", "Project")
-    send(t, CTRL_E)
-    browser("hidden-object-keeps-owner", 1, None, "Project")
-    send(t, CTRL_Y)
-    browser("restored-object", 0, "Project", "Project")
-    send(t, b"4j")
-    browser("select-over-edge", 1, FIFO[2], "fifo/fifo-flow/fast")
-    send(t, UP)
-    screen = browser("reverse-stays-put", 1, "balanced", "fifo/fifo-flow/balanced")
-    click(t, screen, FIFO[2])
-    browser("clicked-scrolled-object", 1, FIFO[2], "fifo/fifo-flow/fast")
-    send(t, CTRL_Y)
-    browser("hidden-profile-keeps-owner", 0, None, "fifo/fifo-flow/fast")
+    screen = t.capture("scroll-browser-open", ["Back to inspection", "Objects", "Actions",
+                                               "Share with Cobalt…", "ASIC Targets"])
+    click(t, screen, "ASIC Targets")
+    t.capture("scroll-browser-chips", ["Project › ASIC Targets", "› Chip: " + FIFO[0]])
     send(t, b"\r")
-    t.capture("scroll-browser-enter-hidden-owner",
+    t.capture("scroll-browser-flows", ["Chip: " + FIFO[0], "› fifo-flow"])
+    send(t, b"\rj\r")
+    t.capture("scroll-browser-profile-actions",
               ["▶ Actions", "› Duplicate Profile", "For: fifo/fifo-flow/fast"])
+    send(t, b"\x1b")
+    t.capture("scroll-browser-restored-flow", ["› fifo-flow"])
 
 
 def local_projects(s, base, renderer, simulation):

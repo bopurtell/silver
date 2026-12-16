@@ -9,6 +9,9 @@
   silver_adapters
   silver_project_integration
   silver_protocol)
+ (foreign_stubs
+  (language c)
+  (names fpga_fs))
  (preprocess
   (pps ppx_jane))
  (lint

@@ -17,9 +17,11 @@ the wrong preset, choose the explicit named command instead. Unknown/custom curr
 presets disable the current-preset command with an explanation; the named choices
 remain available.
 
-**Named commands apply to the current captured workspace.** Choosing Overview
-while in Testing changes that workspace's preset; it does not switch to the workspace
-named Overview or rename the current workspace.
+**In an FPGA-only project, Restore default layout: Overview targets the first
+Overview tab**, even when invoked from Testing. The selected FPGA target chooses
+the Image or IP preset. Other named commands apply to the current captured
+workspace. For example, restoring Timing while in Testing changes that
+workspace's preset without switching to the Timing tab or renaming Testing.
 
 ## What one restore does
 
@@ -37,8 +39,12 @@ Fit remains a client-level layout preference; other workspaces' saved registry
 arrangements are not modified. Responsive/narrow fallback still applies when the
 terminal cannot fit the normal composition.
 
-For Overview this restores tabs across the top, Session/Runs/Resources/
+For the ASIC Overview this restores tabs across the top, Session/Runs/Resources/
 Stage checklist/Planned run down the left, and the domain panels down the right.
+The FPGA Image and IP presets instead put the project menu and workspace tabs
+on the first row, above the target, runs, stages, timing, resources, artifacts
+and console tiles. To change the emphasis of the current Overview, restore
+the **FPGA Overview (Image)** or **FPGA Overview (IP)** preset in that tab.
 
 For Testing this groups Simulation Attempts and Execution on the left, puts Cases
 beside Artifacts, and gives Simulation Logs the width of both investigation
@@ -63,8 +69,9 @@ whose pin remains stored. Repeating the command does not accumulate new tiles.
 | Reset arrangement | Yes | Yes | No | No | No |
 | **Restore default layout** | **Yes** | **Yes** | **Yes** | **Yes** | **Yes** |
 
-The older additive commands retain their original behavior. Nothing restores a
-layout automatically during startup, rendering, palette opening or a skin change.
+The older additive commands retain their original behavior. The stock
+[duplicate FPGA tab upgrade](fpga_projects.md#layouts-and-upgrades) is a
+separate startup operation.
 The built-in definitions in `terminal/workspaces/` are the default source of truth;
 this command does not freeze a private copy of an old version or save a custom
 arrangement as a new default. Portable template export/import remains available

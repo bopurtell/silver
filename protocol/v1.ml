@@ -120,11 +120,163 @@ module Dune_workspace = struct
   end
 end
 
+module Fpga_action = struct
+  let capability = "fpga-jobs"
+
+  module Kind = struct
+    type t = Image | Synthesis [@@deriving bin_io, compare, equal, sexp]
+    let name = function Image -> "image" | Synthesis -> "synthesis"
+    let of_name = function "image" -> Some Image | "synthesis" -> Some Synthesis | _ -> None
+  end
+
+  module Stage = struct
+    type t = Rtl | Synth | Implement | Bitstream [@@deriving bin_io, compare, equal, sexp]
+    let name = function
+      | Rtl -> "rtl"
+      | Synth -> "synth"
+      | Implement -> "implement"
+      | Bitstream -> "bitstream"
+    ;;
+
+    let for_kind = function
+      | Kind.Image -> [ Rtl; Synth; Implement; Bitstream ]
+      | Synthesis -> [ Rtl; Synth ]
+    ;;
+
+    let of_name = function
+      | "rtl" -> Some Rtl
+      | "synth" -> Some Synth
+      | "implement" -> Some Implement
+      | "bitstream" -> Some Bitstream
+      | _ -> None
+    ;;
+  end
+
+  type t =
+    { kind : Kind.t
+    ; id : string
+    ; stage : Stage.t
+    ; catalog_digest : string
+    ; profile : string option [@sexp.option]
+    ; resume : string option [@sexp.option]
+    }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  let label t = String.concat ~sep:" " [ Kind.name t.kind; t.id; Stage.name t.stage ]
+end
+
+module Fpga_run = struct
+  module Step = struct
+    type t = Rtl | Synth | Opt | Place | Route | Checks | Bitstream
+    [@@deriving bin_io, compare, equal, enumerate, sexp]
+
+    let name = function
+      | Rtl -> "rtl"
+      | Synth -> "synth"
+      | Opt -> "opt"
+      | Place -> "place"
+      | Route -> "route"
+      | Checks -> "checks"
+      | Bitstream -> "bitstream"
+    ;;
+
+    let of_name id = List.find all ~f:(fun step -> String.equal id (name step))
+  end
+
+  type profile = { id : string; label : string }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type stage = { id : Step.t; label : string; through : Fpga_action.Stage.t }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type status = Pending | Running | Complete | Failed | Reused
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type stage_progress =
+    { stage : stage; status : status; duration_ms : float option; requested : bool }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type lifecycle = Active | Finished of Job.State.t | Interrupted
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type assessment = Unknown | Passed | Violated
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type metrics =
+    { lut : float option; ff : float option; bram : float option; dsp : float option
+    ; wns_ns : float option; tns_ns : float option
+    ; whs_ns : float option; ths_ns : float option
+    ; drc_errors : float option; drc_warnings : float option
+    }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type clock = { name : string; period_ns : float } [@@deriving bin_io, compare, equal, sexp]
+  type delay_type = Setup | Hold [@@deriving bin_io, compare, equal, sexp]
+  type timing_path =
+    { from : string; to_ : string; slack_ns : float
+    ; delay_type : delay_type option [@sexp.option]
+    }
+  [@@deriving bin_io, compare, equal, sexp]
+  type utilization =
+    { name : string; lut : float option; ff : float option
+    ; bram : float option; dsp : float option
+    }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type evidence = { clocks : clock list; paths : timing_path list; hierarchy : utilization list }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type snapshot =
+    { directory : string; job : Job_id.t; action : Fpga_action.t
+    ; environment : Environment_selection.t; part : string; top : string
+    ; profile : string; parent : string option; lifecycle : lifecycle
+    ; failure : string option; stages : stage_progress list
+    ; metrics : metrics; evidence : evidence; artifacts : string list
+    ; tool_version : string option; input_digest : string option
+    ; timing : assessment; drc : assessment; validated : bool; diagnostics : string list
+    }
+  [@@deriving bin_io, compare, equal, sexp]
+
+  type comparison = { baseline : snapshot; candidate : snapshot; delta : metrics }
+  [@@deriving bin_io, compare, equal, sexp]
+end
+
+module Fpga_read = struct
+  let capability = "fpga-read"
+  let rpc_path = "/api/v1/fpga-read"
+
+  module Request = struct
+    type operation =
+      | History of (Fpga_action.Kind.t * string) option
+      | Inspect of string
+      | Compare of { baseline : string; candidate : string }
+      | Preview of { directory : string; artifact : string option }
+    [@@deriving bin_io, compare, equal, sexp]
+
+    type t = { instance_id : Daemon_instance_id.t; project : Project_id.t; operation : operation }
+    [@@deriving bin_io, compare, equal, sexp]
+  end
+
+  module Payload = struct
+    type t =
+      | Runs of Fpga_run.snapshot list
+      | Run of Fpga_run.snapshot
+      | Compared of Fpga_run.comparison
+      | Text of { contents : string; truncated : bool }
+    [@@deriving bin_io, compare, equal, sexp]
+  end
+
+  module Response = struct
+    type t = (Payload.t, Error.t) Result.t [@@deriving bin_io, compare, equal, sexp]
+  end
+end
+
 module Dune_action = struct
   (* Historical wire name: Build and Test dispatch to the opened project's build tool. *)
   type t =
     | Build
     | Test
+    | Run_fpga of Fpga_action.t
   [@@deriving bin_io, compare, equal, sexp]
 end
 

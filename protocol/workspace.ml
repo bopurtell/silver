@@ -180,6 +180,8 @@ module Snapshot = struct
     ; configuration_pending : bool [@sexp.default false]
     ; config_windows : Config_window.t list [@sexp.default []]
     ; config_workspaces : Config_workspace.t list [@sexp.default []]
+    ; retired_fpga_overview : Workspace_id.t option [@sexp.option]
+      (* A deliberate Reopen must survive the next FPGA layout check. *)
     }
   [@@deriving bin_io, compare, equal, sexp]
 end
@@ -224,6 +226,9 @@ let append_default_editor ?name (s : Snapshot.t) ~window ~binding_revision =
 ;;
 
 module Mutation = struct
+  let close_workspaces_capability = "workspace-close-many"
+  let primary_fpga_overview_capability = "workspace-primary-fpga-overview"
+
   type t =
     | Select_run of
         { workspace : Workspace_id.t
@@ -315,6 +320,19 @@ module Mutation = struct
     (** Hide/restore an arrangement without changing ownership, order or bindings. *)
     | Close_workspace of Workspace_id.t
     | Reopen_workspace of Workspace_id.t
+    | Close_workspaces of Workspace_id.t list
+    | Upgrade_fpga_overview of
+        { workspace : Workspace_id.t
+        ; restore : (string * (string * Geometry.t) list) option
+        ; before : Workspace_id.t option
+        ; retire : Workspace_id.t option
+        ; close : Workspace_id.t list
+        }
+    | Insert_fpga_overview of
+        { window : Window_id.t
+        ; template : Workspace_template.t
+        ; before : Workspace_id.t
+        }
   [@@deriving bin_io, compare, equal, sexp]
 end
 
@@ -574,6 +592,7 @@ let initial ~session_id : Snapshot.t =
   ; configuration_pending = true
   ; config_windows = []
   ; config_workspaces = []
+  ; retired_fpga_overview = None
   ; next_id = 7
   ; main_context
   ; contexts =
@@ -874,7 +893,14 @@ let remove_workspace (s : Snapshot.t) id =
   }
 ;;
 
-let apply_mutation (s : Snapshot.t) (mutation : Mutation.t) =
+let close_workspace (s : Snapshot.t) id =
+  let w = workspace s id in
+  require (not w.closed) "Workspace is already closed";
+  require (has_other_open_workspace s w) "Cannot close the last open workspace in a window";
+  update_workspace s id ~f:(fun w -> { w with closed = true })
+;;
+
+let rec apply_mutation (s : Snapshot.t) (mutation : Mutation.t) =
   match mutation with
   | Apply_config config -> apply_config { s with defaults_initialized = true } config
   | Select_run { workspace = id; context = context_id; expected_selection_revision; run }
@@ -974,11 +1000,43 @@ let apply_mutation (s : Snapshot.t) (mutation : Mutation.t) =
       | next :: rest -> next :: insert rest
     in
     { s with workspaces = insert remaining }
-  | Close_workspace id ->
-    let w = workspace s id in
-    require (not w.closed) "Workspace is already closed";
-    require (has_other_open_workspace s w) "Cannot close the last open workspace in a window";
-    update_workspace s id ~f:(fun w -> { w with closed = true })
+  | Close_workspace id -> close_workspace s id
+  | Close_workspaces ids ->
+    require (not (List.is_empty ids)) "No workspaces to close";
+    List.fold ids ~init:s ~f:close_workspace
+  | Upgrade_fpga_overview { workspace = id; restore; before; retire; close } ->
+    let primary = workspace s id in
+    require (not primary.closed) "The primary Overview is closed";
+    List.iter close ~f:(fun other ->
+      require (not (Workspace_id.equal id other)) "Cannot close the primary Overview";
+      require (Window_id.equal primary.window (workspace s other).window)
+        "Companion workspaces must belong to the same window");
+    let s =
+      match restore with
+      | None -> s
+      | Some (preset, tiles) ->
+        apply_mutation s (Restore_default_layout { workspace = id; preset; tiles })
+    in
+    let s = update_workspace s id ~f:(fun w -> { w with name = "Overview" }) in
+    let s =
+      match before with
+      | None -> s
+      | Some _ -> apply_mutation s (Reorder_workspace { workspace = id; before })
+    in
+    let s = List.fold close ~init:s ~f:close_workspace in
+    (match retire with
+     | None -> s
+     | Some duplicate ->
+       require (Option.is_none s.retired_fpga_overview) "FPGA Overview was already retired";
+       require (not (Workspace_id.equal id duplicate)) "Cannot retire the primary Overview";
+       require (Window_id.equal primary.window (workspace s duplicate).window)
+         "Both Overview tabs must belong to the same window";
+       let s = close_workspace s duplicate in
+       { s with retired_fpga_overview = Some duplicate })
+  | Insert_fpga_overview { window; template; before } ->
+    let s = apply_mutation s (Instantiate_template { window; template }) in
+    let added = List.last_exn s.workspaces in
+    apply_mutation s (Reorder_workspace { workspace = added.id; before = Some before })
   | Reopen_workspace id ->
     let w = workspace s id in
     require w.closed "Workspace is already open";

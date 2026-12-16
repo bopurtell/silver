@@ -7,6 +7,7 @@ import argparse
 from contextlib import closing
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -61,15 +62,22 @@ def setup(base, *, extra_profile=False):
 TITLE = "Manage This Project"
 LEGACY = ["[Try ", "Project workspace", "Management window"]
 INSPECTION = ["> [x] second", "[2 Testing]"]
-HINTS = ["[/ filter]", "Enter select", "Esc back"]
+HINTS = ["[/ filter]", "[? search project]", "Enter open/select", "Esc back"]
 
 
 def open_browser(t, label, keyboard=False, hints=False):
-    if keyboard:
-        send(t, b"\x1bOQ")
-    else:
-        click(t, t.capture(label + "-before", ["Project ▾"]), "Project ▾")
-    click(t, t.capture(label + "-menu", [TITLE]), TITLE)
+    # A newly connected client can discover its first ASIC target while the
+    # menu is open. Silver deliberately rejects that obsolete command capture.
+    stale = "Command target changed; reopen menu"
+    for attempt in range(3):
+        if keyboard:
+            send(t, b"\x1bOQ")
+        else:
+            click(t, t.capture(f"{label}-before-{attempt}", ["Project ▾"]), "Project ▾")
+        click(t, t.capture(f"{label}-menu-{attempt}", [TITLE]), TITLE)
+        result = t.capture(f"{label}-dispatch-{attempt}", [re.compile(f"▶ Objects|{stale}")])
+        if "▶ Objects" in result:
+            break
     return t.capture(label + "-window", [TITLE, "Objects", "Actions", "New IP Library",
                                          *(HINTS if hints else ["[Filter]"])],
                      absent=LEGACY + ([] if hints else HINTS))
@@ -171,12 +179,12 @@ def exercise(s, t):
     screen = open_browser(t, "wide")
     check_frame(screen, right=117, bottom=38)  # 116×38 panel at 120×40
     # Behind the panel the live Testing tiles contain text and grid lines.
-    # Neither may bleed through the unused space between the lists and footer.
+    # Neither may bleed through the unused space between categories and footer.
     rows = screen.splitlines()
-    last_chip = next(i for i, row in enumerate(rows) if "Chip: sram" in row)
+    last_group = next(i for i, row in enumerate(rows) if "Build System" in row)
     footer = next(i for i, row in enumerate(rows) if "For: Project" in row)
-    assert footer > last_chip + 1 and all(not row[3:t.width - 3].strip()
-                                          for row in rows[last_chip + 1:footer]), screen
+    assert footer > last_group + 1 and all(not row[3:t.width - 3].strip()
+                                           for row in rows[last_group + 1:footer]), screen
     # Blanks rendered with a terminal-default background can look correct in
     # the text oracle yet become transparent in the user's terminal.
     Screen = runpy.run_path(str(ROOT / "scripts/test-frontend-composition.py"))["Screen"]
@@ -186,28 +194,28 @@ def exercise(s, t):
     for y in range(1, t.height - 1):
         for x in range(2, t.width - 2):
             assert cells.cells[y][x][1][1] != "default", (x, y)
-    assert all(attr[1] == surface for row in cells.cells[last_chip + 1:footer]
+    assert all(attr[1] == surface for row in cells.cells[last_group + 1:footer]
                for _, attr in row[3:t.width - 3])
+    click(t, screen, "ASIC Targets")
+    screen = t.capture("asic-targets", ["Project › ASIC Targets", "Chip: fifo_demo", "Chip: sram"],
+                       absent=["tuned"])
     click(t, screen, "Chip: sram")
     browse = "Browse flows and profiles"
     screen = t.capture("wide-columns", [browse, "Objects", "Actions"])
     heading, = [r for r in screen.splitlines() if "Objects" in r and "Actions" in r]
     assert heading.index("Objects") < heading.index("Actions"), screen
-    row, = [r for r in screen.splitlines() if browse in r]
-    # The clicked action's Y coordinate also hits an unrelated object in
-    # the left pane. Row-only hit-testing would silently change the owner.
-    assert "IP library:" in row[:row.index(browse)], screen
     click(t, screen, browse)
-    t.capture("expanded-owner", ["tuned"])
-    send(t, b"/sram/timing")
-    screen = t.capture("filtered-children", ["balanced", "tuned"])
+    screen = t.capture("expanded-owner", ["ASIC Targets › Chip: sram", "standard", "timing"])
+    click(t, screen, "timing")
+    send(t, b"/tun")
+    screen = t.capture("filtered-children", ["Filter: tun", "tuned"], absent=["balanced"])
     click(t, screen, "tuned")
     send(t, b"\t")
     location = [TITLE, "For: sram/timing/tuned", "› Duplicate Profile", "▶ Actions"]
 
     def location_screen(label):
         screen = t.capture(label, location)
-        assert any("Filter" in r and "sram/timing" in r for r in screen.splitlines()), screen
+        assert "Filter: tun" in screen, screen
         return screen
 
     # A successful Apply and a cancelled preview must each return to the
@@ -234,6 +242,12 @@ def exercise(s, t):
         assert running_job() == job
         same_launch()
     send(t, b"\x1b")
+    t.capture("back-to-flows", ["ASIC Targets › Chip: sram", "timing"])
+    send(t, b"\x1b")
+    t.capture("back-to-asic-targets", ["Project › ASIC Targets", "› Chip: sram"])
+    send(t, b"\x1b")
+    t.capture("back-to-categories", ["IP Libraries", "Build System", "› ASIC Targets"])
+    send(t, b"\x1b")
     t.capture("live-resumed", ["running", *INSPECTION], absent=[TITLE])
     send(t, b"k")
     t.capture("original-catalog-focus", ["> [x] first", "[2 Testing]"])
@@ -252,6 +266,8 @@ def exercise(s, t):
     # Library commands cover another wizard family and a non-first action.
     # Click it straight from the editing filter, without tabbing to Actions.
     screen = open_browser(t, "library")
+    click(t, screen, "IP Libraries")
+    screen = t.capture("library-group", ["Project › IP Libraries", "[Filter]"])
     click(t, screen, "[Filter]")
     t.capture("library-editing", ["Filter: ▏"], absent=HINTS)
     send(t, b"ip_controlled_fif")
@@ -282,6 +298,8 @@ def exercise(s, t):
     send(t, b"\r")
     t.capture("module-resumed", [TITLE, lib, "Filter: ip_controlled_fifo", "▶ Actions", "› New Module"])
     assert (s.root / "ip/controlled_fifo/trial_module.ml").is_file()
+    send(t, b"\x1b")
+    t.capture("library-parent", ["IP Libraries", "Build System"])
     send(t, b"\x1b")
     t.capture("library-back", ["> [x] first", "[2 Testing]"], absent=[TITLE])
     same_launch()

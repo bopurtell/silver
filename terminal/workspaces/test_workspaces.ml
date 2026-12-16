@@ -304,6 +304,56 @@ let%test_unit "fresh startup initializes the stock window spec before legacy boo
       (Some Presets.bootstrap))
 ;;
 
+let%test_unit "FPGA workspace defaults close only proven stock ASIC tabs in one revision" =
+  let module W = Workspace in
+  let ok result = Result.ok result |> Option.value_exn in
+  let initial = W.initial ~session_id:(W.Session_id.of_string "returning-fpga") in
+  let stock = W.apply initial (Initialize_config Presets.stock_config) |> ok in
+  let ids = Presets.stock_asic_tabs stock |> Option.value_exn in
+  let retired id = List.mem ids id ~equal:W.Workspace_id.equal in
+  let names workspaces = List.map workspaces ~f:(fun (w : W.Arrangement.t) -> w.name) in
+  assert (List.equal String.equal [ "Overview"; "Timing"; "Resources" ]
+    (names (List.filter stock.workspaces ~f:(fun w -> retired w.id))));
+  let mutate mutation : W.Operation.t = Mutate { expected_revision = stock.revision; mutation } in
+  let apply = mutate (Close_workspaces ids) in
+  let migrated = W.apply stock apply |> ok in
+  let fresh = W.apply initial (Initialize_config Presets.fpga_config) |> ok in
+  assert (
+    List.equal
+      String.equal
+      ("Overview" :: names (W.open_workspaces migrated))
+      (names fresh.workspaces));
+  assert (W.Snapshot.equal
+    { stock with
+      revision = stock.revision + 1
+    ; workspaces = List.map stock.workspaces ~f:(fun w -> { w with closed = retired w.id })
+    }
+    migrated);
+  assert (Result.is_error (W.apply migrated apply));
+  assert (Result.is_error (W.apply stock (mutate (Close_workspaces (List.map stock.workspaces ~f:(fun w -> w.id))))));
+  let overview = List.hd_exn stock.workspaces in
+  let upgrade, destination =
+    Presets.Primary_fpga_overview.explicit stock ~window:overview.window ~kind:Image
+      ~personalized:(fun _ -> false)
+    |> Option.value_exn
+  in
+  let upgraded = W.apply stock (mutate upgrade) |> ok in
+  assert (Option.equal W.Workspace_id.equal destination (Some overview.id));
+  assert (List.equal String.equal (names (W.open_workspaces upgraded)) (names fresh.workspaces));
+  assert (W.is_workspace_open upgraded overview.id);
+  let edited = W.apply stock (mutate (Rename_workspace { workspace = overview.id; name = "My Overview" })) |> ok in
+  assert (Option.is_none (Presets.stock_asic_tabs edited));
+  let tile = List.hd_exn stock.tiles in
+  let resized = W.apply stock (mutate (Resize_tile
+    { tile = tile.id; geometry = { tile.requested_geometry with height = 2 } })) |> ok in
+  assert (Option.is_none (Presets.stock_asic_tabs resized));
+  let explicit = { Presets.stock_config with id = "explicit-desk" } in
+  assert (Option.is_none (Presets.stock_asic_tabs (W.apply initial (Initialize_config explicit) |> ok)));
+  assert (Option.is_none (Presets.stock_asic_tabs initial));
+  assert (Option.is_none (Presets.stock_asic_tabs fresh));
+  assert (Option.is_none (Presets.stock_asic_tabs migrated))
+;;
+
 let%test_unit "complete stock spec roundtrips and is accepted as startup input" =
   let text = Presets.export_config () |> Or_error.ok_exn in
   let actual = Workspace_config.Resolved.decode text |> Or_error.ok_exn in

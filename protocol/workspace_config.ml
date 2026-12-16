@@ -183,7 +183,16 @@ let is_stock_editor_instance ~config_id ~window_key (instance : Instance.t) =
 ;;
 
 let builtin_ids =
-  [ "overview"; "timing"; "testing"; "waveforms"; "resources"; "workloads"; editor_preset ]
+  [ "overview"
+  ; "timing"
+  ; "testing"
+  ; "waveforms"
+  ; "resources"
+  ; "workloads"
+  ; editor_preset
+  ; "fpga-overview"
+  ; "fpga-ip-overview"
+  ]
 ;;
 
 let is_builtin key = List.mem builtin_ids key ~equal:String.equal

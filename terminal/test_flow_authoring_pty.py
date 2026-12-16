@@ -130,19 +130,23 @@ def exercise(base, client, daemon):
             # and compare with the direct palette invocation above.
             choose("Project ▾")
             choose("Manage This Project")
+            choose("ASIC Targets")
             send(t, b"/Chip: program_memory\tj\r")
-            t.capture("expanded-memory", ["New Flow"], absent=["Browse flows and profiles"])
-            # Start editing the current filter again, replace it with the
-            # destination, then commit to Actions.
-            send(t, b"/\x15program_memory/standard/balanced\t")
+            t.capture("expanded-memory", ["ASIC Targets › Chip: program_memory", "standard"],
+                      absent=["Browse flows and profiles"])
+            # Global search finds a profile from inside another level of the tree.
+            send(t, b"?program_memory/standard/balanced\t")
             place = ["Manage This Project", "▶ Actions", "For: program_memory/standard/balanced",
-                     "Filter: program_memory/standard/balanced", "› Duplicate Profile"]
+                     "Search: program_memory/standard/balanced", "› Duplicate Profile"]
             t.capture("controlled-profile", place)
             send(t, b"\r")
             choose("Next: new profile ID", "TUNE = area")
             t.capture("controlled-name", ["enter new ID"])
             send(t, b"\x1b")
             t.capture("controlled-cancel", place)
+            for label in ["expanded-memory", "asic-targets", "project-categories"]:
+                send(t, b"\x1b")
+                t.capture("back-" + label, ["Manage This Project"])
             send(t, b"\x1b")
             t.capture("controlled-back", ["Synthesis: available"], absent=["Manage This Project"])
             same_launch()

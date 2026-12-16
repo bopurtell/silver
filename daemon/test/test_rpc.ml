@@ -433,12 +433,186 @@ esac
       ignore (Or_error.ok_exn result : string))
 ;;
 
+let test_fpga_rpc () =
+  let module Catalog = Silver_backend.Fpga_catalog in
+  let module Fpga = V1.Fpga_read in
+  let directory = Filename_unix.temp_dir "silver-fpga-rpc-" "" in
+  let root = Filename.concat directory "project" in
+  Core_unix.mkdir root;
+  let write path data = Out_channel.write_all (Filename.concat root path) ~data in
+  write "dune-project" "(lang dune 3.22)\n(name fpga_test)\n";
+  write "dune" "(executable (name fpga) (libraries unix))\n";
+  write Catalog.filename
+    {|{"schema_version":1,"executable":"fpga.exe","ip":[],
+       "boards":[{"id":"arty","part":"xc7a100t","directory":"."}],
+       "images":[{"id":"demo","board":"arty","top":"top","directory":".","constraints":[],"uses":[]}],
+       "synthesis":[],"profiles":[{"id":"default","label":"Default"},{"id":"fast","label":"Fast"}]}|};
+  write "fpga.ml" {fixture|
+let write dir name data =
+  let path = Filename.concat dir name in
+  let output = open_out (path ^ ".tmp") in
+  output_string output data;
+  close_out output;
+  Sys.rename (path ^ ".tmp") path
+
+let stage id status = Printf.sprintf {|{"id":"%s","status":"%s"}|} id status
+let progress dir rows =
+  write dir "progress.json"
+    (Printf.sprintf {|{"schema_version":1,"stages":[%s]}|}
+      (String.concat "," (List.map (fun (id, status) -> stage id status) rows)))
+
+let () =
+  let endpoint, dir, parent =
+    match Array.to_list Sys.argv with
+    | [_; "run"; "image"; "demo"; "synth"; "--output"; dir; "--profile"; "fast"] ->
+      "synth", dir, None
+    | [_; "run"; "image"; "demo"; "implement"; "--output"; dir; "--profile"; "fast"; "--resume"; parent] ->
+      assert (Sys.file_exists (Filename.concat parent "post_synth.dcp"));
+      "implement", dir, Some parent
+    | _ -> exit 9
+  in
+  Unix.mkdir dir 0o700;
+  let rows, checkpoint, slack =
+    match parent with
+    | None ->
+      print_endline "FPGA fixture live";
+      progress dir ["rtl","complete";"synth","running"];
+      while not (Sys.file_exists "release") do Unix.sleepf 0.02 done;
+      ["rtl","complete";"synth","complete"], "post_synth.dcp", -1
+    | Some _ ->
+      ["rtl","complete";"synth","reused";"opt","complete";"place","complete";
+       "route","complete";"checks","complete"], "post_route.dcp", 2
+  in
+  write dir "design.v" "// fixture RTL";
+  write dir checkpoint "fixture checkpoint";
+  progress dir rows;
+  write dir "evidence.json" {|{"clocks":[{"name":"test_clock","period_ns":8.0}]}|};
+  write dir "result.json" (Printf.sprintf
+    {|{"schema_version":1,"kind":"image","id":"demo","stage":"%s","part":"xc7a100t","top":"top",
+       "profile":"fast","artifacts":["design.v","%s"],"tool_version":"Fixture",
+       "input_digest":"fixture","wns_ns":%d,"whs_ns":0%s}|}
+    endpoint checkpoint slack
+    (match parent with None -> "" | Some path -> Printf.sprintf {|,"resumed_from":"%s"|} path))
+|fixture};
+  let instance_id = V1.Daemon_instance_id.of_string "fpga-instance" in
+  let%bind service =
+    Service.create ~instance_id ~log_dir:(Filename.concat directory "logs") ~state_dir:directory ()
+  in
+  let service = Or_error.ok_exn service in
+  Monitor.protect
+    ~finally:(fun () ->
+      let%bind () = Service.shutdown service in
+      In_thread.run (fun () -> remove_tree directory))
+    (fun () ->
+      let rpc = Rpc.create ~application_version:"test" ~instance_id ~service in
+      let%bind opened_root =
+        Service.open_project_with_discovery service { instance_id; root; environment = Inherit_daemon }
+      in
+      let project = (ok opened_root).project.id in
+      let%bind server = Rpc.start rpc ~port:0 in
+      Monitor.protect ~finally:(fun () -> Cohttp_async.Server.close server) (fun () ->
+        let client = Silver_native_http.Client.create
+          (sprintf "http://127.0.0.1:%d" (Cohttp_async.Server.listening_on server))
+        in
+        let read ?(instance_id = instance_id) ?(project = project) operation =
+          let%map result =
+            Silver_native_http.Client.fpga_read client { instance_id; project; operation }
+          in
+          Or_error.ok_exn result
+        in
+        let%bind wrong = read ~instance_id:"earlier-instance" (History None) in
+        require_instance_changed wrong "FPGA read accepted another daemon instance";
+        let%bind unknown = read ~project:(Project_id.of_string "missing") (History None) in
+        require (match unknown with Error { kind = Not_found; _ } -> true | _ -> false)
+          "FPGA read accepted an unopened project";
+        let%bind empty = read (History None) in
+        require (match ok empty with Runs [] -> true | _ -> false) "empty FPGA history was not empty";
+        let catalog =
+          match Catalog.load ~root with Ok (Some catalog) -> catalog | _ -> failwith "test catalog"
+        in
+        let submit submission_key stage profile resume =
+          let action =
+            V1.Dune_action.Run_fpga
+              { kind = Image; id = "demo"; stage; catalog_digest = catalog.digest; profile; resume }
+          in
+          let%map result = Silver_native_http.Client.submit_job client
+            { instance_id; project; action; submission_key }
+          in
+          Or_error.ok_exn result
+        in
+        let%bind bad_profile = submit "bad-profile" Synth (Some "missing") None in
+        require (Result.is_error bad_profile) "unknown FPGA profile launched";
+        let%bind parent = submit "parent" Synth (Some "fast") None in
+        let parent_job = (ok parent).job.id in
+        let rec live () =
+          let%bind result = read (History (Some (Image, "demo"))) in
+          match ok result with
+          | Runs [ run ] when List.exists run.stages ~f:(fun row ->
+              V1.Fpga_run.equal_status row.status Running) ->
+            require (V1.Fpga_run.equal_lifecycle run.lifecycle Active) "live FPGA run not active";
+            return run.directory
+          | _ ->
+            let%bind () = Clock.after (Time_float.Span.of_ms 20.) in
+            live ()
+        in
+        let%bind live = Clock.with_timeout (Time_float.Span.of_sec 10.) (live ()) in
+        let parent_directory = match live with `Result path -> path | `Timeout -> failwith "no live FPGA progress" in
+        let%bind premature = submit "premature" Implement (Some "fast") (Some parent_directory) in
+        require (Result.is_error premature) "FPGA resumed an active parent";
+        write "release" "";
+        let%bind _ = wait_for_terminal_snapshot rpc instance_id parent_job in
+        let%bind inspected = read (Inspect parent_directory) in
+        (match ok inspected with
+         | Run run when run.validated && List.length run.evidence.clocks = 1 -> ()
+         | Run run ->
+           raise_s [%message "FPGA run completion lost evidence" (run : V1.Fpga_run.snapshot)]
+         | _ -> failwith "unexpected FPGA inspect payload");
+        let%bind child = submit "continue" Implement (Some "fast") (Some parent_directory) in
+        let%bind _ = wait_for_terminal_snapshot rpc instance_id (ok child).job.id in
+        let%bind history = read (History None) in
+        let child_directory =
+          match ok history with
+          | Runs (child :: _) when child.validated
+                                  && Option.equal String.equal child.parent (Some parent_directory) ->
+            child.directory
+          | _ -> failwith "FPGA child did not complete with lineage"
+        in
+        let%bind compared = read (Compare { baseline = parent_directory; candidate = child_directory }) in
+        require
+          (match ok compared with Compared comparison -> Option.equal Float.equal comparison.delta.wns_ns (Some 3.) | _ -> false)
+          "FPGA comparison did not return a matching timing delta";
+        let%bind text = read (Preview { directory = parent_directory; artifact = Some "design.v" }) in
+        require (match ok text with Text { contents; truncated = false } -> String.equal contents "// fixture RTL"
+                                | _ -> false) "FPGA artifact preview did not return retained RTL";
+        let%bind denied = read (Preview { directory = parent_directory; artifact = Some "../console.log" }) in
+        require (Result.is_error denied) "FPGA artifact preview allowed traversal";
+        let instance_id = V1.Daemon_instance_id.of_string "fpga-restarted" in
+        let%bind restarted =
+          Service.create ~instance_id ~log_dir:(Filename.concat directory "restarted-logs")
+            ~state_dir:(Filename.concat directory "restarted-state") ()
+        in
+        let restarted = Or_error.ok_exn restarted in
+        Monitor.protect ~finally:(fun () -> Service.shutdown restarted) (fun () ->
+          let%bind opened =
+            Service.open_project_with_discovery restarted { instance_id; root; environment = Inherit_daemon }
+          in
+          let project = (ok opened).project.id in
+          let%map result =
+            Service.fpga_read restarted
+              { instance_id; project; operation = Compare { baseline = parent_directory; candidate = child_directory } }
+          in
+          require
+            (match ok result with Compared comparison -> Option.equal Float.equal comparison.delta.wns_ns (Some 3.) | _ -> false)
+            "restarted daemon could not compare retained runs")))
+;;
+
 let run ~build_jobs ~simulation_fixture () =
   (* One private project, with Build and Test awaited sequentially. Keep the
      nested Dune allocation independent of the outer test runner's [-j]. *)
   require (build_jobs >= 1 && build_jobs <= 2) "RPC test build jobs must be 1 or 2";
   let%bind () = test_legacy_asic_server () in
   let%bind () = test_legacy_simulation_server () in
+  let%bind () = test_fpga_rpc () in
   let%bind () = run_bazel_test ~simulation_fixture in
   let instance_id = V1.Daemon_instance_id.of_string "instance-1" in
   let directory = Filename_unix.temp_dir "hardcaml-workbench-rpc-test-" "" in
@@ -484,14 +658,18 @@ let run ~build_jobs ~simulation_fixture () =
            [ "snapshot"
            ; "updates"
            ; "open-project"
-           ; "submit-job"
+            ; "submit-job"
+             ; V1.Fpga_action.capability
+             ; V1.Fpga_read.capability
            ; "refresh-integration"
            ; "generate-rtl"
            ; "cancel-job"
            ; "read-log"
            ; "read-artifact"
            ; "read-hierarchy"
-           ; "workspace"
+            ; "workspace"
+             ; Workspace.Mutation.close_workspaces_capability
+             ; Workspace.Mutation.primary_fpga_overview_capability
            ; "asic"
             ; Asic.automatic_discovery_capability
             ; Asic.cached_summary_validation_capability
@@ -633,7 +811,8 @@ let run ~build_jobs ~simulation_fixture () =
         "oversized body without Content-Length was accepted";
       let new_routes =
         [ "/api/v1/open-project"
-        ; "/api/v1/submit-job"
+         ; "/api/v1/submit-job"
+         ; V1.Fpga_read.rpc_path
         ; "/api/v1/refresh-integration"
         ; "/api/v1/generate-rtl"
         ; "/api/v1/cancel-job"
@@ -1255,6 +1434,7 @@ let run ~build_jobs ~simulation_fixture () =
           match action with
           | V1.Dune_action.Build -> "@all"
           | Test -> "@runtest"
+          | Run_fpga _ -> failwith "Unexpected FPGA request"
         in
         require
           (List.equal

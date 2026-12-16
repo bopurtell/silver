@@ -77,6 +77,7 @@ and job_entry =
 
 and job_operation =
   | Dune_action of V1.Dune_action.t
+  | Fpga_run of Fpga_run.t
   | Simulation_task of Simulation_task.t
   | Driver_describe
   | Driver_generate_rtl of
@@ -836,7 +837,7 @@ let append_log t (entry : job_entry) stream data =
        entry.stdout_parts <- kept :: entry.stdout_parts;
        entry.stdout_bytes <- entry.stdout_bytes + String.length kept;
        if String.length kept < String.length data then entry.stdout_overflow <- true)
-   | (Dune_action _ | Simulation_task _), _
+    | (Dune_action _ | Fpga_run _ | Simulation_task _), _
    | (Driver_describe | Driver_generate_rtl _), Stderr -> ());
   let pieces = String.to_list data |> List.chunks_of ~length:(16 * 1024) in
   List.iter pieces ~f:(fun chars ->
@@ -959,7 +960,17 @@ let finish_entry t (entry : job_entry) state status failure =
         (Option.value_map failure ~default:log_failure ~f:(fun s -> s ^ "; " ^ log_failure))
     | _ -> failure
   in
-  update_job
+   let state, failure =
+     match entry.operation with
+     | Fpga_run run ->
+       (match Fpga_run.finish run state failure with
+        | Ok () -> state, failure
+        | Error reason ->
+          (if Job.State.equal state Cancelled then state else Failed),
+          Some ("Could not retain FPGA run status: " ^ reason))
+     | _ -> state, failure
+   in
+   update_job
     t
     entry
     { entry.job with
@@ -1426,7 +1437,7 @@ let run_supervised t entry ~on_finished =
        let session = entry.session in
        let preflight =
          match entry.operation with
-         | Dune_action _ | Driver_describe | Simulation_task _ -> Ok ()
+          | Dune_action _ | Fpga_run _ | Driver_describe | Simulation_task _ -> Ok ()
          | Driver_generate_rtl
              { target
              ; configuration
@@ -1448,9 +1459,10 @@ let run_supervised t entry ~on_finished =
        in
        let%bind preflight =
          match entry.operation with
-         | Simulation_task task ->
-           let%map result = Monitor.try_with_or_error task.preflight in
-           Result.map_error result ~f:Error.to_string_hum
+          | Simulation_task task ->
+            let%map result = Monitor.try_with_or_error task.preflight in
+            Result.map_error result ~f:Error.to_string_hum
+          | Fpga_run run -> In_thread.run (fun () -> Fpga_run.preflight run)
          | _ -> return preflight
        in
        let preflight =
@@ -1467,7 +1479,7 @@ let run_supervised t entry ~on_finished =
          let%bind () =
            match entry.operation with
            | Driver_generate_rtl { output_dir; _ } -> cleanup_path output_dir
-           | Dune_action _ | Driver_describe | Simulation_task _ -> return ()
+                   | Dune_action _ | Fpga_run _ | Driver_describe | Simulation_task _ -> return ()
          in
          return ()
        | Ok () ->
@@ -1477,11 +1489,19 @@ let run_supervised t entry ~on_finished =
              update_job t entry { entry.job with phase = Some "capturing source" };
              let%map source = capture_source session.root in
              entry.source_start <- Some source
-           | Dune_action _ | Driver_describe | Simulation_task _ -> return ()
+            | Dune_action _ | Fpga_run _ | Driver_describe | Simulation_task _ -> return ()
          in
          let invocation =
-           match entry.operation with
-           | Simulation_task task -> task.invocation
+            match entry.operation with
+            | Simulation_task task -> task.invocation
+             | Fpga_run run ->
+               let action =
+                 if run.receipt.modern then run.receipt.action
+                 else { run.receipt.action with profile = None }
+               in
+               Adapter.fpga_invocation ?resume_output:run.resume_output
+                 ~root:session.root ~environment:session.environment
+                 ~executable:run.executable ~output:(Fpga_run.output run) action
            | Dune_action action ->
              (match session.bazel_manifest, t.action_invocation with
               | Some manifest, _ ->
@@ -1516,7 +1536,8 @@ let run_supervised t entry ~on_finished =
          in
           let temp_dir =
             match entry.operation with
-            | Dune_action _ | Driver_describe | Driver_generate_rtl _ -> t.subprocess_temp_dir
+             | Dune_action _ | Fpga_run _ | Driver_describe | Driver_generate_rtl _ ->
+               t.subprocess_temp_dir
             | Simulation_task _ when String.equal entry.job.kind.namespace "preparation" ->
               t.subprocess_temp_dir
             | Simulation_task _ -> None
@@ -1539,7 +1560,7 @@ let run_supervised t entry ~on_finished =
                  (Unusable { reason = "driver launch failed: " ^ reason })
                  []
                  []
-             | Dune_action _ | Driver_generate_rtl _ | Simulation_task _ -> ());
+              | Dune_action _ | Fpga_run _ | Driver_generate_rtl _ | Simulation_task _ -> ());
             if entry.cancel_requested || t.shutting_down
             then finish_entry t entry Cancelled (Some (Launch_failed { reason })) None
             else
@@ -1548,7 +1569,7 @@ let run_supervised t entry ~on_finished =
             let%bind () =
               match entry.operation with
               | Driver_generate_rtl { output_dir; _ } -> cleanup_path output_dir
-              | Dune_action _ | Driver_describe | Simulation_task _ -> return ()
+               | Dune_action _ | Fpga_run _ | Driver_describe | Simulation_task _ -> return ()
             in
             return ()
           | Ok process ->
@@ -1657,17 +1678,34 @@ let run_supervised t entry ~on_finished =
                      (Unusable { reason = "driver discovery was cancelled" })
                      []
                      []
-                 | Dune_action _ | Driver_generate_rtl _ | Simulation_task _ -> ());
+                  | Dune_action _ | Fpga_run _ | Driver_generate_rtl _ | Simulation_task _ -> ());
                 let%bind () =
                   match entry.operation with
                   | Driver_generate_rtl { output_dir; _ } -> cleanup_path output_dir
-                  | Dune_action _ | Driver_describe | Simulation_task _ -> return ()
+                   | Dune_action _ | Fpga_run _ | Driver_describe | Simulation_task _ -> return ()
                 in
                 finish_entry t entry Cancelled (Some status) None;
                 return ())
               else (
-                match entry.operation with
-                | Dune_action _ | Simulation_task _ ->
+                 match entry.operation with
+                 | Fpga_run run ->
+                   let%map result =
+                     match status, !(entry.log_error) with
+                     | Exited 0, None -> In_thread.run (fun () -> Fpga_run.check_result run)
+                     | Exited 0, Some reason -> return (Error reason)
+                     | Exited code, _ ->
+                       return (Error (sprintf "FPGA executable exited with status %d" code))
+                     | Signaled { signal }, _ ->
+                       return (Error ("FPGA executable received signal " ^ signal))
+                     | Launch_failed { reason }, _ -> return (Error reason)
+                   in
+                   if entry.cancel_requested || t.shutting_down
+                   then finish_entry t entry Cancelled (Some status) None
+                   else (
+                     match result with
+                     | Ok _ -> finish_entry t entry Complete (Some status) None
+                     | Error reason -> finish_entry t entry Failed (Some status) (Some reason))
+                 | Dune_action _ | Simulation_task _ ->
                   (match status with
                    | Exited 0 -> finish_entry t entry Complete (Some status) None
                    | Exited _ | Signaled _ ->
@@ -1776,8 +1814,10 @@ let enqueue_job t entry =
 
 let action_kind session (action : V1.Dune_action.t) : Job.Kind.t =
   let namespace = if Option.is_some session.bazel_manifest then "bazel" else "dune" in
-  let name = match action with Build -> "build" | Test -> "test" in
-  { namespace; name }
+  match action with
+  | Build -> { namespace; name = "build" }
+  | Test -> { namespace; name = "test" }
+  | Run_fpga action -> { namespace = "fpga"; name = V1.Fpga_action.label action }
 ;;
 
 let mint_job_id t =
@@ -1820,50 +1860,114 @@ let submit_job
               ~project
               ~created_at:(Timestamp.of_time_ns (Time_ns.now ()))
           in
-          let log_path =
-            Filename.concat
-              t.log_dir
-              (sprintf "job-%d-%d.log" (Pid.to_int (Core_unix.getpid ())) t.next_job_id)
-          in
-          let%map opened = Monitor.try_with_or_error (fun () -> open_job_log log_path) in
-          (match opened with
-           | Error open_error ->
-             let failure =
-               V1.Error.create
-                 Internal_failure
-                 ("could not open job log: " ^ Error.to_string_hum open_error)
-             in
+           let ordinary_log =
+             Filename.concat
+               t.log_dir
+               (sprintf "job-%d-%d.log" (Pid.to_int (Core_unix.getpid ())) t.next_job_id)
+           in
+           let%bind operation =
+             match action with
+             | Build | Test -> return (Ok (Dune_action action, ordinary_log))
+             | Run_fpga _ when Option.is_some session.bazel_manifest ->
+               return (error Unsupported_operation "FPGA targets require Dune")
+             | Run_fpga action ->
+               let%map run = In_thread.run (fun () ->
+                 Fpga_run.allocate ~root:session.root ~environment:session.environment ~job:id action) in
+               (match run with
+                | Ok run -> Ok (Fpga_run run, Fpga_run.log run)
+                | Error reason -> error Invalid_request reason)
+           in
+           match operation with
+           | Error failure ->
              Ivar.fill_exn submission.ready (Error failure);
-             Error failure
-           | Ok (log_writer, log_error) ->
-             let entry =
-               { operation = Dune_action action
-               ; session
-               ; job
-               ; log_path
-               ; log_writer
-               ; log_error
-               ; log_records = Hashtbl.create (module Int)
-               ; log_position = 0
-               ; next_log_offset = 0
-               ; log_tail = return ()
-               ; stdout_parts = []
-               ; stdout_bytes = 0
-               ; stdout_overflow = false
-               ; process = None
-               ; leader_reaped = (fun () -> false)
-               ; cancel_requested = false
-               ; escalation_started = false
-               ; escalation_finished = Ivar.create ()
-               ; finished = Ivar.create ()
-               ; source_start = None
-               ; parallel_simulation = None
-               }
+             return (Error failure)
+           | Ok (operation, log_path) ->
+             let finish_unregistered state reason =
+               match operation with
+               | Fpga_run run ->
+                 ignore (Fpga_run.finish run state reason : (unit, string) Result.t)
+               | _ -> ()
              in
-             Hashtbl.set t.jobs ~key:id ~data:entry;
-             Ivar.fill_exn submission.ready (Ok entry);
-             enqueue_job t entry;
-             Ok { V1.Submit_job.Payload.job })))
+             let%bind opened = Monitor.try_with_or_error (fun () -> open_job_log log_path) in
+             (match opened with
+              | Error open_error ->
+                let reason = "could not open job log: " ^ Error.to_string_hum open_error in
+                let failure = V1.Error.create Internal_failure reason in
+                finish_unregistered Failed (Some reason);
+                Ivar.fill_exn submission.ready (Error failure);
+                return (Error failure)
+              | Ok (log_writer, _) when t.shutting_down ->
+                let%map () = Writer.close log_writer in
+                finish_unregistered Cancelled None;
+                let failure = V1.Error.create Conflict "daemon is shutting down" in
+                Ivar.fill_exn submission.ready (Error failure);
+                Error failure
+              | Ok (log_writer, log_error) ->
+                let entry =
+                  { operation
+                  ; session
+                  ; job
+                  ; log_path
+                  ; log_writer
+                  ; log_error
+                  ; log_records = Hashtbl.create (module Int)
+                  ; log_position = 0
+                  ; next_log_offset = 0
+                  ; log_tail = return ()
+                  ; stdout_parts = []
+                  ; stdout_bytes = 0
+                  ; stdout_overflow = false
+                  ; process = None
+                  ; leader_reaped = (fun () -> false)
+                  ; cancel_requested = false
+                  ; escalation_started = false
+                  ; escalation_finished = Ivar.create ()
+                  ; finished = Ivar.create ()
+                  ; source_start = None
+                  ; parallel_simulation = None
+                  }
+                in
+                Hashtbl.set t.jobs ~key:id ~data:entry;
+                Ivar.fill_exn submission.ready (Ok entry);
+                enqueue_job t entry;
+                return (Ok { V1.Submit_job.Payload.job }))))
+;;
+
+let fpga_read t ({ instance_id; project; operation } : V1.Fpga_read.Request.t) =
+  match check_instance t instance_id with
+  | Error _ as error -> return error
+  | Ok () ->
+    (match Hashtbl.find t.projects project with
+     | None -> return (error Not_found "project is not open")
+     | Some session ->
+       let root = session.root in
+       let active_jobs =
+         Hashtbl.fold t.jobs ~init:[] ~f:(fun ~key ~data:entry jobs ->
+           match entry.operation with
+           | Fpga_run _ when String.equal root entry.session.root && not (Job.is_terminal entry.job) ->
+             key :: jobs
+           | _ -> jobs)
+       in
+       let%map result = In_thread.run (fun () ->
+         let open Result.Let_syntax in
+         let inspect directory = Fpga_run.snapshot ~active_jobs ~root ~directory () in
+         match operation with
+         | History target ->
+           let%map runs = Fpga_run.snapshots ~active_jobs ~root ~target () in
+           V1.Fpga_read.Payload.Runs runs
+         | Inspect directory ->
+           let%map run = inspect directory in
+           V1.Fpga_read.Payload.Run run
+         | Compare { baseline; candidate } ->
+           let%bind baseline = inspect baseline in
+           let%bind candidate = inspect candidate in
+           let%map comparison = Fpga_run.compare ~baseline ~candidate in
+           V1.Fpga_read.Payload.Compared comparison
+         | Preview { directory; artifact } ->
+           let%map contents, truncated = Fpga_run.preview ~root ~directory ~artifact in
+           V1.Fpga_read.Payload.Text { contents; truncated })
+       in
+       Result.map_error result ~f:(V1.Error.create Invalid_request))
 ;;
 
 let generate_rtl
@@ -1988,7 +2092,7 @@ let active_driver_job t session =
     &&
     match entry.operation with
     | Driver_describe -> not (Job.is_terminal entry.job)
-    | Dune_action _ | Driver_generate_rtl _ | Simulation_task _ -> false)
+     | Dune_action _ | Fpga_run _ | Driver_generate_rtl _ | Simulation_task _ -> false)
 ;;
 
 let apply_manifest_load t session manifest_load =
@@ -2184,14 +2288,14 @@ let cancel_entry t entry =
            (Unusable { reason = "driver discovery was cancelled" })
            []
            []
-       | Dune_action _ | Driver_generate_rtl _ | Simulation_task _ -> ());
+        | Dune_action _ | Fpga_run _ | Driver_generate_rtl _ | Simulation_task _ -> ());
       finish_entry t entry Cancelled None None;
       run_next t entry.session.root;
       let%bind () = Writer.close entry.log_writer in
       let%bind () =
         match entry.operation with
         | Driver_generate_rtl { output_dir; _ } -> cleanup_path output_dir
-        | Dune_action _ | Driver_describe | Simulation_task _ -> return ()
+         | Dune_action _ | Fpga_run _ | Driver_describe | Simulation_task _ -> return ()
       in
       return ()
     | None -> Ivar.read entry.finished)

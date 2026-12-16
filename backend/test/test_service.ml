@@ -318,6 +318,7 @@ let test_failure_modes ~root ~log_dir =
   let invocation ~root ~environment:_ = function
     | V1.Dune_action.Build -> shell root "exit 7"
     | Test -> shell root "kill -TERM $$"
+    | Run_fpga _ -> failwith "Unexpected FPGA request"
   in
   let%bind () =
     with_service ~root ~log_dir invocation (fun service project ->

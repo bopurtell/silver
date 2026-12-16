@@ -160,4 +160,20 @@ let action_invocation
       ~root
       environment
       [ "build"; jobs_argument; "--root"; root; "--no-buffer"; test_alias ]
+  | Run_fpga _ -> invalid_arg "FPGA execution requires a validated launch"
+;;
+
+let fpga_invocation ?resume_output ~root ~environment ~executable ~output (action : V1.Fpga_action.t) =
+  if Bool.(Option.is_some action.resume <> Option.is_some resume_output)
+  then invalid_arg "FPGA resume requires a validated provider output path";
+  let option flag = function None -> [] | Some value -> [ flag; value ] in
+  invocation
+    ~root
+    environment
+    ([ "exec"; "--root"; root; "./" ^ executable; "--"; "run"
+     ; V1.Fpga_action.Kind.name action.kind; action.id
+     ; V1.Fpga_action.Stage.name action.stage; "--output"; output
+     ]
+     @ option "--profile" action.profile
+     @ option "--resume" resume_output)
 ;;

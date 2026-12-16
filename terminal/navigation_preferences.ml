@@ -51,6 +51,7 @@ type t =
        [@sexp.default []] [@sexp_drop_default.equal]
   ; testing_artifacts : (string * Silver_protocol.Simulation.Artifact.t) list
        [@sexp.default []] [@sexp_drop_default.equal]
+  ; fpga : Fpga_workspace.saved option [@sexp.option]
   }
 [@@deriving sexp]
 
@@ -74,6 +75,17 @@ let validate (t : t) =
   check_string t.session;
   check_optional t.active;
   check_optional t.active_window;
+  Option.iter t.fpga ~f:(fun fpga ->
+    let check_target (_, id) = check_string id in
+    Option.iter fpga.target ~f:check_target;
+    if List.length fpga.selections > 128 then fail "FPGA selection count exceeded";
+    if List.contains_dup (List.map fpga.selections ~f:fst) ~compare:Poly.compare
+    then fail "duplicate FPGA target";
+    List.iter fpga.selections ~f:(fun (target, selection) ->
+      check_target target;
+      check_string selection.profile;
+      List.iter [ selection.pinned; selection.stage; selection.artifact; selection.baseline ]
+        ~f:check_optional));
   if List.length t.workspaces > 256 then fail "workspace count limit exceeded";
   let workspace_ids = List.map t.workspaces ~f:(fun w -> w.id) in
   unique workspace_ids;
@@ -164,6 +176,7 @@ let create ~project_key ~session ~active ~workspaces =
     ; workspaces
     ; workloads = []
     ; testing_artifacts = []
+    ; fpga = None
     }
   in
   ignore (encode t : string);

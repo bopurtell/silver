@@ -50,6 +50,7 @@ type t =
   ; workspaces : workspace list
   ; workloads : (string * Workloads_view.saved) list
   ; testing_artifacts : (string * Silver_protocol.Simulation.Artifact.t) list
+  ; fpga : Fpga_workspace.saved option
   }
 
 (** All operations raise on invalid data, following the other preference sidecars. IDs are

@@ -67,7 +67,10 @@ def exercise(silver, base):
                                  "Run: none selected"])
         term.palette("Manage This Project")
         screen = term.capture("manage", ["Manage This Project", "Objects", "Actions",
-                                         "networking_uart", "networking_common"])
+                                         "IP Libraries", "Build System"])
+        click(term, screen, "IP Libraries")
+        screen = term.capture("libraries", ["Project › IP Libraries",
+                                            "networking_uart", "networking_common"])
         click(term, screen, "networking_uart")
         screen = term.capture("library-selected", ["For: ip/uart", "Browse files"])
         click(term, screen, "Browse files")

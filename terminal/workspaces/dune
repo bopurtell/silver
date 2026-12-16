@@ -12,7 +12,7 @@
   testing
   waveforms
   presets)
- (libraries core silver_protocol)
+ (libraries core core_unix.filename_unix silver_project_integration silver_protocol)
  (preprocess
   (pps ppx_jane)))
 
@@ -39,8 +39,14 @@
 
 (library
  (name silver_workspaces_test)
- (modules test_workspaces)
- (libraries core silver_protocol silver_workspaces)
+ (modules test_workspaces test_project_layouts)
+ (libraries
+  core
+  core_unix
+  core_unix.filename_unix
+  core_unix.sys_unix
+  silver_protocol
+  silver_workspaces)
  (inline_tests
   (flags
    (-source-tree-root .)))

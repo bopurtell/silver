@@ -3103,7 +3103,9 @@ let tile_view
           | "resource-summary" -> "resources"
           | "timing-paths" -> "timing · paths"
           | "timing-detail" -> "timing · selected path"
-          | "timing-context" -> "timing · provenance"
+           | "timing-context" -> "timing · provenance"
+           | kind when Fpga_workspace.is_pane kind ->
+             Fpga_workspace.title (Fpga_workspace.pane kind |> Option.value_exn)
           | kind when P.Waveforms.is_pane kind ->
             P.Waveforms.title (Option.value_exn (P.Waveforms.pane kind))
           | "run-selector" ->
@@ -3588,23 +3590,35 @@ let footer_row host =
   || (host.chrome && (host.main_hints || not (String.is_empty host.notice)))
 ;;
 
-(** The same outer and inner geometry is used by rendering and page navigation. *)
-let tile_layout host ({ Dimensions.width; height } : Dimensions.t) =
+let fpga_overview (workspace : W.Arrangement.t) =
+  match workspace.preset with
+  | Some ("fpga-overview" | "fpga-ip-overview") -> true
+  | _ -> false
+;;
+
+let layout_with_header host ({ Dimensions.width; height } : Dimensions.t) ~header_rows =
   let width = Int.max 1 width
   and height = Int.max 1 height in
   let available =
-    Int.max
-      1
-      (height
-       - (if show_global_header host then 1 else 0)
-       - if footer_row host then 1 else 0)
+    Int.max 1 (height - header_rows - Bool.to_int (footer_row host))
   in
   let tiles = H.tiles host in
   let zoomed =
     Option.value_map (H.active host) ~default:false ~f:(fun w ->
       Option.is_some w.zoomed_tile)
   in
-  let definition = Option.bind (H.active host) ~f:(H.render_definition host) in
+  let definition =
+    Option.bind (H.active host) ~f:(fun workspace ->
+      Option.map (H.render_definition host workspace) ~f:(fun (definition : P.Definition.t) ->
+        match definition.layout with
+        | P.Common.Stack (Leaf { kind = "workspace-tabs"; _ } :: body)
+          when fpga_overview workspace ->
+          (* Keep the normal one-row strip when the authored tracks need a fallback grid. *)
+          { definition with
+            layout = Workspace_tabs_bar { key = "workspace-tabs"; body = Stack body }
+          }
+        | _ -> definition))
+  in
   let layout_mode = H.effective_layout_mode host in
   let fit =
     match definition with
@@ -3729,6 +3743,41 @@ let tile_layout host ({ Dimensions.width; height } : Dimensions.t) =
   available, compact, layout
 ;;
 
+(* FPGA Overview has no Session tile. Its navigation strip replaces the banner
+   only when it actually occupies the first row, including in compact Fit. *)
+let workspace_layout host dimensions =
+  let header_rows = Bool.to_int (show_global_header host) in
+  let fpga_fit =
+    header_rows = 1
+    && H.equal_layout_mode (H.effective_layout_mode host) Fit
+    && Option.exists (H.active host) ~f:(fun workspace ->
+      fpga_overview workspace && Option.is_none workspace.zoomed_tile)
+    && List.exists (H.tiles host) ~f:(fun tile -> H.workspace_tabs tile.kind)
+  in
+  if not fpga_fit
+  then header_rows, layout_with_header host dimensions ~header_rows
+  else (
+    let (_, _, cells) as layout = layout_with_header host dimensions ~header_rows:0 in
+    let strip =
+      List.exists cells ~f:(fun (tile, (cell : W.Geometry.t)) ->
+        if not (H.workspace_tabs tile.kind)
+           || cell.x <> 0 || cell.y <> 0 || cell.width <> dimensions.width
+        then false
+        else (
+          let local = H.local host tile.id in
+          let panel = panel_geometry host tile ~width:cell.width ~height:cell.height in
+          let body = body_bounds host tile panel in
+          body.x = 0 && body.y = 0 && body.height > 0
+          && not local.utility_detail
+          && Option.is_none local.artifacts
+          && Option.is_none local.inspection))
+    in
+    if strip then 0, layout else header_rows, layout_with_header host dimensions ~header_rows)
+;;
+
+(** Page navigation uses the same tile geometry as rendering and hit testing. *)
+let tile_layout host dimensions = snd (workspace_layout host dimensions)
+
 type workspace_cell =
   { host : H.t
   ; tile : W.Tile.t
@@ -3743,7 +3792,7 @@ let workspace_cells
   host
   dimensions
   =
-  let available, compact, layout = tile_layout host dimensions in
+  let top, (available, compact, layout) = workspace_layout host dimensions in
   let companion =
     Option.filter editor_companion ~f:(fun _ ->
       Option.exists (H.active host) ~f:(fun workspace ->
@@ -3774,20 +3823,19 @@ let workspace_cells
          :: cells None rest
        | _ -> { host; tile; bounds } :: cells companion rest)
   in
-  available, compact, cells companion layout
+  top, available, compact, cells companion layout
 ;;
 
 (** Hit-test the workspace layer at a zero-based terminal cell. A frame,
     padding or heading hit still identifies the tile, but only body cells
     have a body-relative (column,row). The caller owns overlay routing. *)
 let pointer_geometry ?editor_companion host (dimensions : Dimensions.t) ~x ~y =
-  let top = Bool.to_int (show_global_header host) in
-  if x < 0 || x >= dimensions.width || y < top || y >= dimensions.height
+  if x < 0 || x >= dimensions.width || y < 0 || y >= dimensions.height
   then None
   else (
-    let available, _, layout = workspace_cells ?editor_companion host dimensions in
+    let top, available, _, layout = workspace_cells ?editor_companion host dimensions in
     let y = y - top in
-    if y >= available
+    if y < 0 || y >= available
     then None
     else
       List.find_map layout ~f:(fun { host; tile; bounds = g } ->
@@ -3816,8 +3864,7 @@ let pointer_hit ?editor_companion host dimensions ~x ~y =
 (** Screen-space body bounds for hosted tiles, using the same fit/zoom,
     frame, padding and chrome calculation as rendering and hit testing. *)
 let hosted_body ?editor_companion host dimensions ~f =
-  let _, _, cells = workspace_cells ?editor_companion host dimensions in
-  let top = Bool.to_int (show_global_header host) in
+  let top, _, _, cells = workspace_cells ?editor_companion host dimensions in
   List.find_map cells ~f:(fun { host; tile; bounds = cell } ->
     if not (f tile) then None
     else (
@@ -4670,8 +4717,11 @@ let render_workspace
   let appearance = host.H.appearance in
   let width = Int.max 1 width
   and height = Int.max 1 height in
+  let top, available, compact, layout =
+    workspace_cells ?editor_companion ~editor_companion_focused host dimensions
+  in
   let header =
-    if not (show_global_header host)
+    if top = 0
     then []
     else
       [ lines
@@ -4681,23 +4731,22 @@ let render_workspace
           ~height:1
           [ (match host.registry, H.active host with
              | Some s, Some w ->
-               let c = W.context s w.context in
-               sprintf
-                 "%s | run %s | %s: %s | %s | %s"
-                 w.name
-                 (Option.value_map c.selected_run ~default:"none" ~f:display_run)
-                 (if W.Context_id.equal c.id s.main_context
-                  then indicator_label appearance.icons Linked "Linked"
-                  else indicator_label appearance.icons Independent "Independent")
-                 c.name
-                 (Option.value_map data.project ~default:"Workbench" ~f:(fun p -> p.name))
-                 data.status
+                 let project = Option.value_map data.project ~default:"Workbench" ~f:(fun p -> p.name) in
+                 if List.exists (H.tiles host) ~f:(fun tile -> Fpga_workspace.is_pane tile.kind)
+                 then sprintf "%s | %s | %s" w.name project data.status
+                 else (
+                   let c = W.context s w.context in
+                   sprintf
+                     "%s | run %s | %s: %s | %s | %s"
+                     w.name
+                     (Option.value_map c.selected_run ~default:"none" ~f:display_run)
+                     (if W.Context_id.equal c.id s.main_context
+                      then indicator_label appearance.icons Linked "Linked"
+                      else indicator_label appearance.icons Independent "Independent")
+                     c.name project data.status)
              | _ -> "Workbench | " ^ host.notice)
           ]
       ]
-  in
-  let available, compact, layout =
-    workspace_cells ?editor_companion ~editor_companion_focused host dimensions
   in
   let content =
     if Option.is_none host.registry
@@ -4889,9 +4938,10 @@ let palette_controls host (p : H.palette) =
     @ (match starter with
        | Chip _ when current -> [ input "Toggle registration" (Character 'r') ]
        | _ -> [])
-  | Some (Starter_result (_, select)) ->
-    [ input "Done" Enter ]
-    @ (if current && Option.is_some select then [ input "Select target" (Character 's') ] else [])
+   | Some (Starter_result (_, select)) ->
+     [ input "Done" Enter ]
+     @ (if current && Option.is_some select then [ input "Select target" (Character 's') ] else [])
+   | Some (Fpga_text _) -> [ input "Done" Enter ]
   | Some (Chip_directory | Module_directory _) ->
     submit "Next" (nonblank && not (Filename.is_absolute p.query))
   | Some (Chip_mapping _) -> submit "Next" (String.equal p.query "ui_in:uo_out:comb8")
@@ -5025,7 +5075,8 @@ let palette_page host dimensions =
         ^ " · Esc cancels · ↑/↓ scroll"
       | Some (H.Starter_result (_, Some _)) ->
         "s: Select new chip target · Enter/Esc closes · ↑/↓ scroll"
-      | Some (H.Starter_result _) -> "AUTHORING RESULT · Enter/Esc closes · ↑/↓ scroll"
+       | Some (H.Starter_result _) -> "AUTHORING RESULT · Enter/Esc closes · ↑/↓ scroll"
+       | Some (H.Fpga_text _) -> "FPGA EVIDENCE · Enter/Esc closes · ↑/↓ scroll"
       | Some (H.Workload_bundle (left, _)) ->
         (if left then "CAPTURE A" else "CAPTURE B")
         ^ " — exact absolute verified bundle directory; source digest stays frozen"
@@ -5124,7 +5175,7 @@ let palette_page host dimensions =
         ; "Connect ui_in[7:0] to Block.create and drive uo_out[7:0]."
         ; "Combinational; no clock/reset. Bidirectional outputs and enables tied low."
         ]
-      | Some (H.Starter_preview _ | H.Starter_result _) ->
+       | Some (H.Starter_preview _ | H.Starter_result _ | H.Fpga_text _) ->
         let rows =
           match p.argument with
           | Some (H.Starter_preview (preview, Chip (source, _))) -> H.starter_preview_lines ~source preview
@@ -5138,7 +5189,8 @@ let palette_page host dimensions =
           | Some (H.Starter_preview (preview, Bluespec_module_in _)) ->
             H.starter_preview_lines ~build_tool:Bazel preview
           | Some (H.Starter_preview (preview, _)) -> H.starter_preview_lines preview
-          | Some (H.Starter_result (rows, _)) -> rows
+           | Some (H.Starter_result (rows, _)) -> rows
+           | Some (H.Fpga_text rows) -> rows
           | _ -> assert false
         in
         List.concat_map rows ~f:(wrap_cells ~width)
@@ -5161,7 +5213,7 @@ let palette_page host dimensions =
     let promptless_form =
       match p.argument with
       | Some (H.Delete_workspace_confirmation _ | H.Starter_wait _ | H.Starter_preview _
-             | H.Starter_result _) -> true
+              | H.Starter_result _ | H.Fpga_text _) -> true
       | _ -> false
     in
     let prompt =
@@ -5187,7 +5239,9 @@ let palette_page host dimensions =
     let help_height = Int.max 0 (body_height - heading_height - List.length prompt) in
     let help_limit = Int.max 0 (List.length help - help_height) in
     let scrolling_help =
-      match p.argument with Some (H.Starter_preview _ | H.Starter_result _) -> true | _ -> false
+       match p.argument with
+       | Some (H.Starter_preview _ | H.Starter_result _ | H.Fpga_text _) -> true
+       | _ -> false
     in
     let help = if scrolling_help then List.drop help (Int.min p.index help_limit) else help in
     let header =
@@ -6407,7 +6461,9 @@ let%test_unit "Editor and origin use separate native frames and share their body
   in
   let check_geometry ((_, origin) as editor_companion) =
     let cells focused =
-      let _, _, cells = workspace_cells ~editor_companion ~editor_companion_focused:focused editor dimensions in
+      let _, _, _, cells =
+        workspace_cells ~editor_companion ~editor_companion_focused:focused editor dimensions
+      in
       assert (List.length cells = 3);
       let left = List.nth_exn cells 1 and right = List.nth_exn cells 2 in
       assert (W.Tile_id.equal left.tile.id editor_tile.id);
@@ -6559,6 +6615,107 @@ let%test_unit "blank workspace paints and hit-tests the stock navigation strip o
     let overlay = screen opened in
     assert (String.equal top (List.hd_exn overlay));
     assert (String.is_substring (List.nth_exn overlay 1) ~substring:"Project"))
+;;
+
+let%test_unit "FPGA Image, IP and restored Overview share the ASIC top strip and hit routing" =
+  let initialize config initial =
+    W.apply initial (Initialize_config config) |> Result.ok |> Option.value_exn
+  in
+  let mutate (registry : W.Snapshot.t) mutation =
+    W.apply registry (Mutate { expected_revision = registry.revision; mutation })
+    |> Result.ok
+    |> Option.value_exn
+  in
+  let project : Project.t =
+    { id = Project_id.of_string "networking"
+    ; root = Project_root.of_absolute_path "/fixture/hardcaml_networking"
+    ; name = "hardcaml_networking"
+    ; integration = Project_integration.generic_dune
+    ; targets = []
+    ; configurations = []
+    }
+  in
+  let stock, data, _ = refinement_fixture_with (initialize P.Presets.stock_config) in
+  let data = { data with project = Some project } in
+  let screen ?render_pane host dimensions =
+    render_workspace ?render_pane host data dimensions |> plain_text |> String.split_lines
+  in
+  let find kind host = List.find_exn (H.tiles host) ~f:(fun tile -> String.equal kind tile.kind) in
+  let check_strip host dimensions =
+    let workspace = H.active host |> Option.value_exn in
+    let tabs = find "workspace-tabs" host in
+    let top = List.hd_exn (screen host dimensions) in
+    assert (String.is_prefix top ~prefix:" Project ▾ │");
+    assert (String.is_substring top ~substring:("[1 " ^ workspace.name ^ "]"));
+    let cell_x pattern = cell_width (String.prefix top (String.substr_index_exn top ~pattern)) in
+    let project_x = cell_x "Project" and testing_x = cell_x "2 Testing" in
+    assert (Poly.equal (menu_trigger_at host data dimensions ~x:project_x ~y:0) (Some `Project));
+    assert (Option.is_none (menu_trigger_at host data dimensions ~x:project_x ~y:1));
+    assert (Option.is_none (menu_trigger_at host data dimensions ~x:testing_x ~y:0));
+    let hit, body, position =
+      pointer_geometry host dimensions ~x:testing_x ~y:0 |> Option.value_exn
+    in
+    assert (W.Tile_id.equal hit.id tabs.id && body.height >= 1);
+    let column, row = Option.value_exn position in
+    assert (column = testing_x && row = 0);
+    assert (
+      Option.equal W.Workspace_id.equal
+        (workspace_tab_at host data hit ~width:body.width ~height:body.height ~column ~row)
+        (Option.map (H.workspace_at_index host 1) ~f:(fun workspace -> workspace.id)));
+    let available, _, _ = tile_layout host dimensions in
+    assert (available = dimensions.height - 1)
+  in
+  let normal = { Dimensions.width = 80; height = 40 } in
+  check_strip stock normal;
+  let stock_registry = Option.value_exn stock.registry in
+  let stock_overview = H.active stock |> Option.value_exn in
+  List.iter [ P.Presets.Image; Synthesis ] ~f:(fun kind ->
+    let fresh, _, _ =
+      refinement_fixture_with (initialize (P.Presets.fpga_config_for kind))
+    in
+    let preset = P.Presets.fpga_preset kind |> P.Presets.find |> Option.value_exn in
+    let restored = mutate stock_registry (P.Definition.restore preset ~workspace:stock_overview.id) in
+    let restored = W.Snapshot.sexp_of_t restored |> W.Snapshot.t_of_sexp in
+    assert (
+      List.exists restored.tiles ~f:(fun tile ->
+        W.Workspace_id.equal tile.workspace stock_overview.id
+        && String.equal tile.kind "live-status" && tile.hidden));
+    let restored = H.switch (H.receive H.empty restored) stock_overview.id in
+    List.iter [ fresh; restored ] ~f:(fun host ->
+      let target = find "fpga-target" host in
+      let host = { host with focus = Some target.id } in
+      let short = { normal with height = 12 } in
+      List.iter [ normal; { normal with width = 58 }; { normal with height = 22 }; short ]
+        ~f:(fun dimensions ->
+          check_strip host dimensions;
+          let render_pane (tile : W.Tile.t) ~width:_ ~height:_ =
+            Option.some_if (W.Tile_id.equal target.id tile.id) (View.text "target body")
+          in
+          let _, body =
+            hosted_body host dimensions ~f:(fun tile -> W.Tile_id.equal target.id tile.id)
+            |> Option.value_exn
+          in
+          let row = List.nth_exn (screen ~render_pane host dimensions) body.y in
+          assert (String.is_substring row ~substring:"target body");
+          let hit, cell = pointer_hit host dimensions ~x:body.x ~y:body.y |> Option.value_exn in
+          assert (W.Tile_id.equal target.id hit.id);
+          assert ([%equal: (int * int) option] cell (Some (0, 0))));
+      let tabs = find "workspace-tabs" host in
+      let focused_tabs = { host with focus = Some tabs.id } in
+      check_strip focused_tabs short;
+      let check_banner host dimensions =
+        let workspace = H.active host |> Option.value_exn in
+        let top = List.hd_exn (screen host dimensions) |> String.strip in
+        [%test_eq: string] top (workspace.name ^ " | hardcaml_networking | connected");
+        assert (Option.is_none (pointer_hit host dimensions ~x:1 ~y:0))
+      in
+      check_banner host { normal with height = 8 };
+      let registry = Option.value_exn host.registry in
+      let workspace = H.active host |> Option.value_exn in
+      let zoomed = mutate registry (Set_zoom { workspace = workspace.id; tile = Some target.id }) in
+      check_banner (H.receive host zoomed) normal;
+      let hidden = mutate registry (Set_tile_hidden { tile = tabs.id; hidden = true }) in
+      check_banner (H.receive host hidden) normal))
 ;;
 
 let%test_unit "authored workspace navigation retains intentional panel chrome" =

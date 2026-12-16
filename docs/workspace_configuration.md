@@ -222,6 +222,68 @@ An omitted field inherits defaults. S-expression option values use parentheses:
 Explicit local appearance/header preferences take precedence over definition defaults.
 Content-specific flags take effect on tiles implementing those capabilities.
 
+## Repository defaults for Dune projects
+
+A repository can ship `.silver/project.sexp` so a fresh Silver session opens the
+appropriate desk. This example shows all the optional fields:
+
+```sexp
+((version 1)
+ (default_target ((kind Image) (id mac-validation)))
+ (image_layout layouts/board.sexp)
+ (ip_layout layouts/ip.sexp)
+ (chip_layout layouts/chip.sexp)
+ (default_layout layouts/default.sexp))
+```
+
+Only `version` is required. `default_target` selects a catalog target without
+launching it. Use `Image` for a board image or `Synthesis` for standalone IP
+characterization; the ID must match a target of that kind. Without a valid
+repository default, Silver uses its normal catalog selection. A saved target
+selection takes precedence. An FPGA-only project can start on its first
+catalog target; a mixed project needs a valid saved or repository FPGA target
+selection to use an FPGA-specific layout.
+
+`image_layout` and `ip_layout` apply only when a matching FPGA target is
+selected. `chip_layout` applies to ASIC-only projects. `default_layout` is the
+fallback whenever the applicable kind-specific layout is absent, including
+generic Dune projects and mixed projects without a selected FPGA target.
+If neither layout applies, Silver uses stock. An explicit
+`--workspace-config` takes precedence for fresh sessions, and all saved
+workspace arrangements stay in place.
+
+The optional layouts use the [workspace composition format](#windows-and-reusable-workspace-definitions).
+Paths are relative to `.silver` in the project opened on the local client. Use
+ordinary files and directories; absolute paths, symlinks, and empty, `.` or
+`..` components are rejected. The manifest and each referenced layout are
+limited to 64 KiB. A malformed manifest or invalid layout is reported and Silver
+can start with stock defaults. No parent directories are searched.
+`.silver/project.json` remains the separate Bazel project configuration.
+
+Use `(definition (Builtin fpga-overview))` for a board image desk or
+`(definition (Builtin fpga-ip-overview))` for an IP desk. Both FPGA Overview
+presets have a workspace strip, target controls, runs, stages, timing, resources,
+artifacts and a log. The image desk gives implementation stages more space; the
+IP desk gives more room to runs and utilization. A custom definition can
+rearrange the same FPGA tile kinds: `fpga-target`, `fpga-runs`, `fpga-stages`,
+`fpga-timing`, `fpga-resources`, `fpga-artifacts` and `fpga-log`.
+
+The selected target kind picks the initial composition. Changing targets later
+updates what FPGA tiles show and retains the current workspace layout.
+To add a repository composition to a saved session, use
+[explicit additive application](#explicit-additive-application) with the
+referenced layout file, such as `.silver/layouts/ip.sexp`.
+
+### Use the first Overview tab in an FPGA-only project
+
+If your saved desk has only Testing, Waveforms and Editor, open **Space c c**
+and choose **Open FPGA Overview**. This puts **Overview** first. When an old
+stock arrangement has both **1 Overview** and **5 FPGA Overview**, Silver
+recognizes that pair at startup and closes the duplicate without deleting it.
+An explicit `--workspace-config` skips this upgrade. Customized desks are
+preserved. See [FPGA layouts and upgrades](fpga_projects.md#layouts-and-upgrades)
+for restore and reopen commands.
+
 ## First startup and saved sessions
 
 ```sh
@@ -233,11 +295,14 @@ The terminal reads a bounded file on the **client**, resolves built-ins and send
 data to the daemon. No daemon access to the client pathname is required.
 
 - A fresh session receives the entire composition in one atomic operation.
-- Without a selected file, fresh startup uses the stock window composition
-  (Overview, Testing, Waveforms, Timing, Resources and Editor). The built-in Editor
-  is also available alongside a custom composition.
-- Existing sessions win over startup configuration, including sessions edited before
-  the first terminal attaches. Legacy unfinished bootstrap remains supported.
+- For a fresh session, an explicit `--workspace-config` takes precedence over
+  the repository layout, which takes precedence over stock. FPGA-only projects
+  with a resolved target use Overview (FPGA), Testing, Waveforms and Editor.
+  Other projects use Overview, Testing, Waveforms, Timing, Resources and Editor.
+  The built-in Editor is also available alongside a custom composition.
+- Existing sessions keep their saved layout, including sessions edited before
+  the first terminal attaches. Startup configuration is not reapplied to them,
+  even with `--workspace-config`. Legacy unfinished bootstrap remains supported.
 - On first load of an older registry, Silver adds the Editor if missing without
   replacing existing workspaces. A custom workspace named Editor keeps its own ID.
   The built-in Editor keeps `workspace-editor` even when moved, renamed, or closed.

@@ -858,7 +858,17 @@ let%expect_test "V1 1B operation values have portable codecs and bounded wire sh
     V1.Dune_workspace.Inspection.bin_write_t
     V1.Dune_workspace.Inspection.bin_read_t
     workspace;
-  List.iter [ V1.Dune_action.Build; Test ] ~f:(fun value ->
+  List.iter
+    [ V1.Dune_action.Build
+    ; Test
+     ; Run_fpga
+         { kind = Image; id = "validation"; stage = Rtl; catalog_digest = "catalog-digest"
+         ; profile = None; resume = None }
+     ; Run_fpga
+         { kind = Image; id = "validation"; stage = Implement; catalog_digest = "catalog-digest"
+         ; profile = Some "fast"; resume = Some "_build/silver-fpga/run-parent" }
+    ]
+    ~f:(fun value ->
     check
       "Dune action"
       V1.Dune_action.equal

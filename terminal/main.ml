@@ -10,6 +10,11 @@ module Host = Terminal_presentation.Workspace_host
 module Flow_authoring = Terminal_presentation.Flow_authoring
 module Host_view = Terminal_presentation.Host_view
 module Browser = Terminal_presentation.Project_browser
+module Fpga_catalog = Silver_backend.Fpga_catalog
+module Fpga_run = Silver_backend.Fpga_run
+module Fpga_action = V1.Fpga_action
+module Fpga_ui = Terminal_presentation.Fpga_workspace
+module Presets = Silver_workspaces.Presets
 module Appearance = Terminal_presentation.Appearance
 module Indicator = Terminal_presentation.Indicator
 module Synthesis_view = Terminal_presentation.Synthesis_view
@@ -139,6 +144,28 @@ type terminal_prefix =
   ; deadline : Time_ns.t
   }
 
+type fpga_ui_state =
+  { mutable saved : Fpga_ui.saved
+  ; mutable touched : bool
+  ; mutable catalog : (Fpga_catalog.t option, string) Result.t
+  ; mutable project_layout : Presets.Project.t option
+  ; mutable layout_notice : string option
+  ; mutable layout_checked : bool
+  ; mutable overview_checked : bool
+  ; mutable runs : (Fpga_ui.target * (V1.Fpga_run.snapshot list, string) Result.t) option
+  ; mutable console : (string * string list) option
+  ; mutable read_after : Time_ns.t
+  ; mutable reading : bool
+  ; mutable submissions : Fpga_action.t list
+  }
+
+let new_fpga_ui () =
+  { saved = Fpga_ui.empty; touched = false; catalog = Ok None; project_layout = None
+  ; layout_notice = None; layout_checked = false; overview_checked = false
+  ; runs = None; console = None
+  ; read_after = Time_ns.epoch; reading = false; submissions = [] }
+;;
+
 type session =
   { requested_endpoint : string option
   ; local_project_files : bool
@@ -200,6 +227,7 @@ type session =
   ; mutable show_connection_details : bool
   ; mutable connection_details_scroll : int
   ; mutable host : Host.t
+  ; mutable fpga : fpga_ui_state
   ; mutable workspace_config : Workspace_config.Resolved.t option
   ; mutable registry_busy : bool
   ; mutable asic : Asic.Snapshot.t option
@@ -443,7 +471,8 @@ let create_session
       ; painted_browser = None
       ; show_connection_details = false
       ; connection_details_scroll = 0
-      ; host = Host.empty
+       ; host = Host.empty
+       ; fpga = new_fpga_ui ()
       ; workspace_config = None
       ; registry_busy = false
       ; asic = None
@@ -631,6 +660,128 @@ let editor_project session : Editor_workspace.project option =
       when String.equal root (Project_root.to_absolute_path project.root) ->
       Some { id = project.id; root }
     | _ -> None)
+;;
+
+let fpga_root session =
+  match editor_project session, session.opened with
+  | Some project, Some opened when V1.Environment_summary.uses_dune opened.environment ->
+    Some project.root
+  | _ -> None
+;;
+
+let asic_configured session ~root =
+  let module Integration = Silver_project_integration in
+  Option.exists session.asic ~f:(fun asic -> asic.configured)
+  || List.exists
+      (Integration.Config_location.candidate_paths ~root ~filename:Integration.Asic_config.filename)
+      ~f:(fun path -> not (Poly.equal (Sys_unix.file_exists path) `No))
+;;
+
+let fpga_only session =
+  Option.exists (fpga_root session) ~f:(fun root ->
+    Option.value ~default:false
+      (Result.ok (Fpga_catalog.checked (fun () -> Fpga_catalog.present ~root)))
+    && not (asic_configured session ~root))
+;;
+
+let fpga_layout_editable session =
+  Option.is_none session.workspace_config
+  && Option.is_none session.presentation_preference_notice
+  && List.mem session.hello.capabilities Workspace.Mutation.primary_fpga_overview_capability
+       ~equal:String.equal
+  && fpga_only session
+;;
+
+let fpga_workspace_personalized session (registry : Workspace.Snapshot.t) id =
+  let module W = Workspace in
+  let module T = Terminal_presentation.Tile_presentation in
+  List.Assoc.mem session.host.resource_orientations id ~equal:W.Workspace_id.equal
+  || List.Assoc.mem session.host.workspace_presentation
+       (W.Workspace_id.to_string id) ~equal:String.equal
+  || List.exists registry.tiles ~f:(fun tile ->
+       W.Workspace_id.equal id tile.workspace
+       && not (T.equal_overrides (Host.local session.host tile.id).presentation T.inherit_))
+;;
+
+let fpga_service session =
+  List.mem session.hello.capabilities Fpga_action.capability ~equal:String.equal
+;;
+
+let fpga_layout_kind = function
+  | Fpga_action.Kind.Image -> Presets.Image
+  | Synthesis -> Presets.Synthesis
+;;
+
+let fpga_repository_target fpga catalog =
+  Option.bind fpga.project_layout ~f:Presets.Project.default_target
+  |> Option.bind ~f:(fun target ->
+    let kind =
+      match target.kind with
+      | Presets.Image -> Fpga_action.Kind.Image
+      | Synthesis -> Synthesis
+    in
+    List.find (Fpga_ui.targets catalog) ~f:(fun t ->
+      Fpga_ui.equal_target (kind, target.id) (Fpga_ui.key t)))
+;;
+
+let fpga_selection fpga catalog =
+  if Option.is_some fpga.saved.target
+  then fpga.saved
+  else
+    { fpga.saved with target = Option.map (fpga_repository_target fpga catalog) ~f:Fpga_ui.key }
+;;
+
+let fpga_target ?(allow_fallback = true) fpga =
+  match fpga.catalog with
+  | Ok (Some catalog) ->
+    let selection = fpga_selection fpga catalog in
+    if allow_fallback || Option.is_some selection.target
+    then Fpga_ui.selected_target selection catalog
+    else None
+  | _ -> None
+;;
+
+let fpga_workspace_defaults session =
+  let open Option.Let_syntax in
+  let%bind target = fpga_target session.fpga in
+  let%bind registry = session.host.registry in
+  let%bind active = Host.active session.host in
+  if fpga_layout_editable session
+  then
+    Presets.Primary_fpga_overview.explicit registry ~window:active.window
+      ~kind:(fpga_layout_kind target.kind) ~personalized:(fpga_workspace_personalized session registry)
+  else None
+;;
+
+let fpga_runs fpga target =
+  match fpga.runs with
+  | Some (key, runs) when Fpga_ui.equal_target key target -> runs
+  | _ -> Error "Reading retained FPGA runs…"
+;;
+
+let load_fpga_layout session =
+  let fpga = session.fpga in
+  match fpga_root session with
+  | Some root when not fpga.layout_checked ->
+    let%map catalog, layout = In_thread.run (fun () ->
+      Fpga_catalog.load ~root, Presets.Project.load ~root) in
+    if phys_equal session.fpga fpga then (
+      fpga.layout_checked <- true;
+      fpga.catalog <- catalog;
+      let notice text =
+        fpga.layout_notice <- Some text;
+        session.host <- { session.host with notice = Artifact_view.safe text }
+      in
+      (match layout with
+       | Error error -> notice ("Repository workspace layout: " ^ Error.to_string_hum error)
+       | Ok layout -> fpga.project_layout <- layout);
+      match catalog, fpga.project_layout with
+      | Ok (Some catalog), Some layout
+        when Option.is_some (Presets.Project.default_target layout)
+             && Option.is_none (fpga_repository_target fpga catalog) ->
+        notice "Repository default FPGA target is not declared in the current catalog"
+      | _ -> ())
+  | _ -> return ()
 ;;
 
 (* As with embedded editing, use the root supplied to this local Silver
@@ -896,7 +1047,7 @@ let read_job_log_id session (job : Job_id.t option) =
   | Some job ->
     let state = log_state session job in
     (match state.fetch with
-     | Presentation.Log_fetch.Received { eof = true } -> return ()
+     | Presentation.Log_fetch.Received { eof = true } | Fetching -> return ()
      | _ ->
        let requested_instance = session.hello.instance_id in
        state.fetch <- Presentation.Log_fetch.Fetching;
@@ -933,6 +1084,79 @@ let read_job_log session job =
 ;;
 
 let read_selected_log session = read_job_log session (selected_job session)
+
+let refresh_fpga session =
+  let fpga = session.fpga in
+  let visible = List.exists (Host.tiles session.host) ~f:(fun tile -> Fpga_ui.is_pane tile.kind) in
+  match fpga_root session with
+  | Some root when visible && not fpga.reading
+                   && Time_ns.(now () >= fpga.read_after) ->
+    fpga.reading <- true;
+    fpga.read_after <- Time_ns.add (Time_ns.now ()) (Time_ns.Span.of_ms 850.);
+    Monitor.protect ~finally:(fun () -> fpga.reading <- false; return ()) (fun () ->
+      let client = session.client in
+      let active_jobs = List.filter_map (project_jobs session) ~f:(fun job ->
+        Option.some_if (not (Job.is_terminal job)) job.id) in
+      let still_current () = phys_equal session.fpga fpga && phys_equal session.client client in
+      let%bind catalog = In_thread.run (fun () -> Fpga_catalog.load ~root) in
+      if not (still_current ()) then return ()
+      else (
+        fpga.catalog <- catalog;
+        match fpga_target fpga with
+        | None -> fpga.runs <- None; fpga.console <- None; return ()
+        | Some target ->
+          let key = Fpga_ui.key target in
+          let selected = Fpga_ui.selection fpga.saved key in
+          let%bind runs, console = In_thread.run (fun () ->
+            match Fpga_run.snapshots ~active_jobs ~root ~target:(Some key) () with
+            | Error _ as error -> error, None
+            | Ok runs ->
+              let runs =
+                List.fold (List.filter_opt [selected.pinned; selected.baseline]) ~init:runs
+                  ~f:(fun runs directory ->
+                    if List.exists runs ~f:(fun (run : V1.Fpga_run.snapshot) ->
+                         String.equal run.directory directory)
+                    then runs
+                    else
+                      match Fpga_run.snapshot ~active_jobs ~root ~directory () with
+                      | Ok run when Fpga_ui.equal_target key (run.action.kind, run.action.id) ->
+                        runs @ [run]
+                      | _ -> runs)
+              in
+              let inspected = Fpga_ui.inspected runs selected in
+              let runs =
+                match Option.bind inspected ~f:(fun run ->
+                  Fpga_run.snapshot ~active_jobs ~root ~directory:run.directory () |> Result.ok) with
+                | Some full when Fpga_ui.equal_target key (full.action.kind, full.action.id) ->
+                  List.map runs ~f:(fun run ->
+                    if String.equal run.directory full.directory then full else run)
+                | _ -> runs
+              in
+              let console = Option.bind inspected ~f:(fun run ->
+                match Fpga_run.preview ~root ~directory:run.directory ~artifact:None with
+                | Ok (contents, truncated) ->
+                  Some (run.directory,
+                    String.split_lines contents
+                    @ if truncated then [ "Preview capped at 64 KiB; full log retained." ] else [])
+                | Error _ -> None)
+              in
+              Ok runs, console)
+          in
+          if not (still_current ()
+                  && Option.equal Fpga_ui.equal_target (Some key)
+                       (Option.map (fpga_target fpga) ~f:Fpga_ui.key))
+          then return ()
+          else (
+            fpga.runs <- Some (key, runs);
+            fpga.console <- console;
+            let run =
+              Result.ok runs |> Option.bind ~f:(fun runs ->
+                Fpga_ui.inspected runs (Fpga_ui.selection fpga.saved key))
+              |> Option.filter ~f:(fun run -> List.mem active_jobs run.job ~equal:Job_id.equal)
+            in
+            read_job_log_id session (Option.map run ~f:(fun run -> run.job)))))
+  | _ -> return ()
+;;
 
 let updates_request diagnostics thunk =
   Monitor.try_with_or_error thunk
@@ -1289,7 +1513,9 @@ let clear_waveform_on_navigation session host =
 let apply_navigation_preferences session =
   match session.navigation_pending, session.host.registry, current_project session with
   | Some saved, Some _, Some project ->
-    session.navigation_pending <- None;
+     session.navigation_pending <- None;
+    if not session.fpga.touched
+    then Option.iter saved.fpga ~f:(fun saved -> session.fpga.saved <- saved);
     let host =
       Host.restore_navigation_focus
         saved
@@ -1354,8 +1580,11 @@ let save_navigation_preferences session =
               | Some old ->
                 { workspace with
                   testing = Option.first_some workspace.testing old.testing
-                ; timing = Option.first_some workspace.timing old.timing
-                })
+                 ; timing = Option.first_some workspace.timing old.timing
+                 })
+        ; fpga =
+            (if Fpga_ui.equal_saved session.fpga.saved Fpga_ui.empty
+             then None else Some session.fpga.saved)
         }
       in
       let encoded = N.encode saved in
@@ -2670,16 +2899,75 @@ let add_default_tiles session (registry : Workspace.Snapshot.t) workspace =
       (Silver_workspaces.Definition.apply definition ~workspace:workspace.id)
 ;;
 
+let reconcile_primary_fpga_overview session =
+  let fpga = session.fpga in
+  match session.host.registry, fpga_target fpga with
+  | Some snapshot, Some target when not fpga.overview_checked ->
+    fpga.overview_checked <- true;
+    if not (fpga_layout_editable session) || session.registry_busy
+    then return ()
+    else (
+      match snapshot.windows with
+      | [] -> return ()
+      | window :: _ ->
+        let plan registry =
+          Presets.Primary_fpga_overview.duplicate registry ~window:window.id
+            ~kind:(fpga_layout_kind target.kind)
+            ~personalized:(fpga_workspace_personalized session registry)
+        in
+        (match plan snapshot with
+         | None -> return ()
+         | Some (mutation, _) ->
+           mutate_workspace session ~expected_revision:snapshot.revision
+             ~current:(fun () ->
+               phys_equal session.fpga fpga && fpga_layout_editable session
+               && Option.exists session.host.registry ~f:(fun current ->
+                 Workspace.Session_id.equal current.session_id snapshot.session_id
+                 && current.revision = snapshot.revision
+                 && Option.exists (plan current) ~f:(fun (next, _) ->
+                   Workspace.Mutation.equal mutation next)))
+             mutation))
+  | _ -> return ()
+;;
+
 let initialize_host_layout session =
+  let layout_checked = session.fpga.layout_checked in
+  let%bind () = load_fpga_layout session in
   let operation =
     Option.bind session.host.registry ~f:(fun snapshot ->
-      Silver_workspaces.Presets.startup_operation
-        ?selected:session.workspace_config
-        snapshot)
+      if not snapshot.configuration_pending
+      then Presets.startup_operation snapshot
+      else (
+        let asic =
+          Option.exists (fpga_root session) ~f:(fun root -> asic_configured session ~root)
+        in
+        let context : Presets.Project.context =
+          match fpga_target ~allow_fallback:(not asic) session.fpga with
+          | Some target ->
+            let kind = fpga_layout_kind target.kind in
+            if asic then Mixed_fpga kind else Fpga_only kind
+          | None ->
+            let has_fpga_targets =
+              match session.fpga.catalog with
+              | Ok (Some catalog) -> not (List.is_empty (Fpga_ui.targets catalog))
+              | _ -> false
+            in
+            if asic && not has_fpga_targets then Chip else Generic
+        in
+        let selected =
+          Presets.Project.startup_layout
+            ~explicit:session.workspace_config ~project:session.fpga.project_layout ~context
+        in
+        Presets.startup_operation ~selected snapshot))
   in
-  match operation with
-  | Some operation -> workspace_request session operation
-  | None -> return ()
+  let%map () =
+    match operation with
+    | Some operation -> workspace_request session operation
+    | None -> reconcile_primary_fpga_overview session
+  in
+  if not layout_checked
+  then Option.iter session.fpga.layout_notice ~f:(fun notice ->
+    session.host <- { session.host with notice = Artifact_view.safe notice })
 ;;
 
 let simulation_request_unchecked session tile_id (operation : Simulation.Operation.t) =
@@ -3645,6 +3933,7 @@ let verify_selected_summary_on_open session =
 let refresh_host session =
   let%bind () = hydrate_retained session in
   let%bind () = initialize_host_layout session in
+  don't_wait_for (refresh_fpga session);
   let%bind () = refresh_waveforms session in
   let%bind () = save_navigation_preferences session in
   let%bind () =
@@ -3873,6 +4162,7 @@ and reconnect session =
     then (
       session.asic <- None;
       session.host <- { session.host with preparation = None });
+    if project_changed then session.fpga <- new_fpga_ui ();
     if instance_changed || project_changed
     then (
       session.navigation_restore_revision <- session.navigation_revision;
@@ -5607,13 +5897,46 @@ let render
       ?editor_companion
       ?editor_companion_focused
       ~overlay_background:terminal_overlay
-      ~render_pane:(fun tile ~width ~height ->
+       ~render_pane:(fun tile ~width ~height ->
         match Option.bind extra_pane ~f:(fun render -> render tile ~width ~height) with
-        | Some pane -> Some pane
-        | None ->
-          match hierarchy_pane session tile ~width ~height with
-          | Some pane -> Some pane
-          | None -> waveform_pane session tile ~width ~height)
+         | Some pane -> Some pane
+         | None ->
+           match Fpga_ui.pane tile.kind with
+           | Some pane ->
+             let fpga = session.fpga in
+             let saved =
+               match fpga.catalog with
+               | Ok (Some catalog) -> fpga_selection fpga catalog
+               | _ -> fpga.saved
+             in
+             let runs =
+               Option.value_map (fpga_target fpga) ~default:(Ok [])
+                 ~f:(fun target -> fpga_runs fpga (Fpga_ui.key target))
+             in
+             let log (run : V1.Fpga_run.snapshot) =
+               match run.lifecycle, Hashtbl.find session.logs run.job with
+               | Active, Some { records = _ :: _; _ } -> data.log_lines run.job
+               | _ ->
+                 (match fpga.console with
+                  | Some (directory, lines) when String.equal directory run.directory -> lines
+                  | _ -> [ "No console output available yet." ])
+             in
+              let rows = Fpga_ui.rows ~pane ~width ~height ~scroll:(Host.local session.host tile.id).scroll
+                ~saved ~catalog:fpga.catalog ~runs ~log in
+             let rows =
+               if Fpga_ui.equal_pane pane Target
+                then rows @ List.map (Option.to_list fpga.layout_notice)
+                  ~f:Terminal_presentation.Evidence_style.plain
+               else rows
+             in
+              let appearance = Host.effective_appearance session.host in
+              Some (Fpga_ui.render ~attrs:(Host_view.evidence_attrs appearance) ~width ~height rows
+                |> Host_view.box ~width ~height
+                |> Host_view.colored appearance Foreground)
+           | None ->
+             match hierarchy_pane session tile ~width ~height with
+             | Some pane -> Some pane
+             | None -> waveform_pane session tile ~width ~height)
       (remember_palette (displayed_host session))
       data
       dimensions
@@ -5777,7 +6100,8 @@ let session_of_baseline_fixture (fixture : Baseline_fixture.t) =
     ; painted_browser = None
     ; show_connection_details = fixture.show_connection_details
     ; connection_details_scroll = 0
-    ; host = Host.empty
+     ; host = Host.empty
+     ; fpga = new_fpga_ui ()
     ; workspace_config = None
     ; registry_busy = false
     ; asic = None
@@ -6019,12 +6343,62 @@ let share_command =
 
 let authoring_build_tool session = Option.value (project_build_tool session) ~default:Dune
 
+let fpga_groups ~launchable (catalog : Fpga_catalog.t) =
+  let target (target : Fpga_catalog.target) =
+    let launch stage =
+      let action : Fpga_action.t =
+        { kind = target.kind; id = target.id; stage; catalog_digest = catalog.digest
+        ; profile = None; resume = None }
+      in
+      let title =
+        match stage with
+        | Fpga_action.Stage.Rtl -> "Generate RTL"
+        | Synth -> "Run synthesis"
+        | Implement -> "Run implementation"
+        | Bitstream -> "Build bitstream"
+      in
+      Host.command
+        ?unavailable:(Option.some_if (not launchable) "The local daemon does not support FPGA jobs")
+        ("fpga.launch." ^ Fpga_action.Stage.name stage)
+        title target.part (Launch_fpga action)
+    in
+    let history =
+      Host.command "fpga.history" "Inspect FPGA runs…" "logs reports artifacts history"
+        (Fpga_history (Some (target.kind, target.id)))
+    in
+    let summary =
+      Host.command "fpga.target" "Inspect target…" "read declaration"
+        (Fpga_summary
+           ([ target.id ^ " · " ^ target.part; "Top: " ^ target.top; "Sources: " ^ target.directory ]
+            @ List.map target.constraints ~f:(fun path -> "Constraint: " ^ path)
+            @ List.map target.uses ~f:(fun ip -> "Uses IP: " ^ ip)))
+    in
+    let overview = Host.command "fpga.select-target" "Open FPGA target in Overview"
+        "select FPGA context" (Open_fpga (Some (Fpga_ui.key target))) in
+    target.id, target.directory, overview
+      :: List.map (Fpga_ui.endpoints catalog target.kind) ~f:launch @ [ history; summary ]
+  in
+  List.filter_map catalog.boards ~f:(fun board ->
+    let images = List.filter catalog.images ~f:(fun image ->
+      Option.equal String.equal image.board (Some board.id)) in
+    Option.some_if (not (List.is_empty images))
+      ("FPGA Images · " ^ board.id, List.map images ~f:target))
+  @ Option.to_list (Option.some_if (not (List.is_empty catalog.synthesis))
+      ("Synthesis Targets", List.map catalog.synthesis ~f:target))
+  @ Option.to_list (Option.some_if (not (List.is_empty catalog.boards))
+      ("Platforms", List.map catalog.boards ~f:(fun board ->
+         board.id, board.directory,
+         [ Host.command "fpga.platform" "Inspect platform…" "read declaration"
+             (Fpga_summary [ board.id; "Part: " ^ board.part; "Sources: " ^ board.directory ]) ])))
+;;
+
 let offers_project_authoring (opened : V1.Open_project.Payload.t) =
   V1.Environment_summary.uses_dune opened.environment
   || V1.Dune_workspace.Inspection.supports_bluespec_authoring opened.workspace
 ;;
 
 let host_catalog_base session =
+  let fpga_only = fpga_only session in
   (if session.local_project_files && Option.is_some session.opened
    then Host.project_entry_commands
    else [])
@@ -6037,12 +6411,14 @@ let host_catalog_base session =
    | Some _ ->
      (match authoring_build_tool session with
       | Dune ->
-        [ Host.command "project.new-ip" "New IP Library…" "new ip" Choose_ip_template
-        ; Host.command "project.new-module" "New Module…" "new module" Choose_module_directory
-        ; Host.command "project.new-chip" "New Chip Target…" "new chip" Choose_chip_source
-        ; Host.command "project.new-flow" "New Flow…" "new methodology" (New_flow None)
-        ; Host.command "project.duplicate-profile" "Duplicate Profile…" "copy settings" (Duplicate_profile None)
-        ]
+         [ Host.command "project.new-ip" "New IP Library…" "new ip" Choose_ip_template
+         ; Host.command "project.new-module" "New Module…" "new module" Choose_module_directory
+         ]
+         @ (if fpga_only then [] else
+         [ Host.command "project.new-chip" "New Chip Target…" "new chip" Choose_chip_source
+         ; Host.command "project.new-flow" "New Flow…" "new methodology" (New_flow None)
+         ; Host.command "project.duplicate-profile" "Duplicate Profile…" "copy settings" (Duplicate_profile None)
+         ])
       | Bazel ->
         [ Host.command "project.new-ip" "New IP Library…" "new ip bluespec bazel"
             (Name_starter Bluespec_ip)
@@ -6053,14 +6429,18 @@ let host_catalog_base session =
        Host.command ("project.library." ^ label ^ ":" ^ dir)
          (Artifact_view.safe ("Library: " ^ label ^ " · " ^ dir))
          "select library actions" (Library_actions dir)))
-  @ (match session.opened with
-     | None -> [ share_command ]
-     | Some _ ->
-       [ Host.command "project.manage" "Manage This Project…" "project browser" Manage_project
-       ; share_command
-       ])
+   @ (match session.opened with
+      | None -> [ share_command ]
+      | Some _ ->
+        [ Host.command "project.manage" "Manage This Project…" "project browser" Manage_project
+        ; share_command
+        ])
+    @ Option.value_map (fpga_workspace_defaults session) ~default:[] ~f:(fun _ ->
+       [ Host.command "fpga.workspace-defaults" "Apply FPGA workspace defaults"
+           "upgrade the primary Overview; close exact stock duplicates" Apply_fpga_workspace_defaults ])
   @
-  (if session.local_project_files
+   (if session.local_project_files
+       && not fpga_only
       && Option.is_some session.opened
       && (match authoring_build_tool session with Dune -> true | Bazel -> false)
       && not (adopted_here session)
@@ -6073,11 +6453,37 @@ let host_catalog_base session =
          Setup_project
      ]
    else [])
-  @ Host.catalog
-    ?build_tool:(project_build_tool session)
-    session.host
-    ~project:(current_project session)
-    ~jobs:(project_jobs session)
+   @ List.filter
+     (Host.catalog
+        ?build_tool:(project_build_tool session)
+        session.host
+        ~project:(current_project session)
+        ~jobs:(project_jobs session))
+      ~f:(fun command -> not (fpga_only && match command.action with
+        | Discover_asic -> true
+        | _ -> String.equal command.id "workspace.restore-default-layout.overview"))
+   @ Option.value_map (fpga_root session) ~default:[] ~f:(fun root ->
+     let available =
+       Fpga_catalog.checked (fun () ->
+         Fpga_catalog.present ~root || Poly.equal
+           (Sys_unix.file_exists (Filename.concat root Fpga_run.base)) `Yes)
+       |> Result.ok |> Option.value ~default:false
+     in
+     if available
+       then [ { (Host.command "fpga.open" "Open FPGA Overview"
+                  "open Overview choose image IP out-of-context target" (Open_fpga None))
+                with exact_queries = if fpga_only then [ "ov" ] else [] }
+           ; Host.command "fpga.choose-target" "Choose hardware target…"
+               "FPGA image IP out-of-context ASIC chip context"
+               (Fpga_input (Target, Pick_target))
+           ; Host.command "fpga.project-history" "Inspect all FPGA runs…"
+               "job history logs reports artifacts" (Fpga_history None) ]
+      else [])
+   @ (if fpga_only then
+        [ Host.command "workspace.restore-default-layout.overview"
+            "Restore default layout: Overview (hide extras)" "restore primary FPGA preset layout"
+            Restore_fpga_overview ]
+      else [])
   @ Option.to_list (declaration_command session)
   @ Option.to_list (verify_evidence_command session)
   @ Option.value_map (editor_project session) ~default:[] ~f:(fun project ->
@@ -6377,6 +6783,23 @@ let host_catalog_base session =
 
 (* Contextual actions for the focused view lead the palette and key dispatch. *)
 let host_catalog session =
+  let fpga_commands =
+    if not (List.exists (Host.tiles session.host) ~f:(fun tile -> Fpga_ui.is_pane tile.kind))
+    then []
+    else
+      List.map
+        [ "profile", "Choose FPGA profile…", Fpga_ui.Target, Fpga_ui.Pick_profile
+        ; "through", "Choose FPGA through-stage…", Target, Pick_through
+        ; "review", "Review FPGA launch…", Target, Review_launch
+        ; "details", "Inspect selected FPGA run…", Runs, Open
+        ; "follow", "Follow latest FPGA run", Runs, Follow
+        ; "baseline", "Set or clear FPGA comparison baseline", Runs, Set_baseline
+        ; "compare", "Compare FPGA runs…", Runs, Compare
+        ; "continue", "Continue FPGA checkpoint…", Runs, Continue
+        ]
+        ~f:(fun (id, title, pane, input) ->
+          Host.command ("fpga." ^ id) title "FPGA Overview" (Fpga_input (pane, input)))
+  in
   let resource_commands =
     Option.value_map session.asic ~default:[] ~f:(fun asic ->
       let source_label label (selection : Asic.Selection.t option) =
@@ -6439,7 +6862,7 @@ let host_catalog session =
   in
   Host.contextual
     session.host
-    (host_catalog_base session @ resource_commands @ workload_commands)
+    (fpga_commands @ host_catalog_base session @ resource_commands @ workload_commands)
 ;;
 
 let timing_prefetch_neighbors = ref 2
@@ -7316,6 +7739,158 @@ let quit_input session input ~exit =
   if should_exit then exit () else Bonsai_term.Effect.Ignore
 ;;
 
+let open_target_workspace session ~preset ~contains ~on_open =
+  match session.host.registry, Host.active session.host with
+  | Some before, Some active ->
+    let window = active.window in
+    let current_client = session.client in
+    let navigation_revision = session.navigation_revision in
+    let in_window registry =
+      List.find (Workspace.open_workspaces registry) ~f:(fun workspace ->
+        Workspace.Window_id.equal window workspace.window && contains registry workspace)
+    in
+    (match in_window before with
+     | Some workspace -> activate_workspace session workspace.id; on_open (); return ()
+     | None ->
+       let current () =
+         phys_equal current_client session.client
+         && navigation_revision = session.navigation_revision
+         && Option.exists session.host.registry ~f:(fun registry ->
+           Workspace.Session_id.equal before.session_id registry.session_id)
+       in
+       let mutation : Workspace.Mutation.t =
+         match List.find before.workspaces ~f:(fun workspace ->
+           workspace.closed && Workspace.Window_id.equal workspace.window window
+           && contains before workspace) with
+         | Some closed -> Reopen_workspace closed.id
+         | None ->
+           Instantiate_template
+             { window; template = (Presets.builtins preset |> Or_error.ok_exn).template }
+       in
+       mutate_workspace ~current session mutation ~on_snapshot:(fun registry ->
+         if current () then
+           Option.iter (in_window registry) ~f:(fun workspace ->
+             activate_workspace session workspace.id;
+             on_open ())))
+  | _ -> return ()
+;;
+
+let fpga_workspace_contains registry workspace =
+  List.exists registry.Workspace.Snapshot.tiles ~f:(fun tile ->
+    Workspace.Workspace_id.equal tile.workspace workspace.Workspace.Arrangement.id
+    && not tile.hidden
+    && Fpga_ui.is_pane tile.kind)
+;;
+
+let apply_primary_fpga_plan session (captured : Host.capture) ~current (mutation, existing) ~on_open =
+  let navigation_revision = session.navigation_revision in
+  mutate_workspace session ~expected_revision:captured.revision ~current mutation
+    ~on_snapshot:(fun snapshot ->
+      if navigation_revision = session.navigation_revision
+         && Workspace.Session_id.equal captured.session snapshot.session_id
+         && snapshot.revision > captured.revision
+      then (
+        let destination =
+          match existing with
+          | Some _ -> existing
+          | None ->
+            let previous = Workspace.workspace snapshot captured.workspace in
+            List.hd (Presets.Primary_fpga_overview.in_window snapshot previous.window)
+            |> Option.map ~f:(fun w -> w.id)
+        in
+        Option.iter destination ~f:(fun id ->
+          if Option.exists session.host.registry ~f:(fun current ->
+               Workspace.is_workspace_open current id)
+          then (
+            activate_workspace session id;
+            on_open ()))))
+;;
+
+let open_primary_fpga_overview ?(primary_only = false) session captured ~kind ~current ~on_open =
+  let module Primary = Presets.Primary_fpga_overview in
+  match session.host.registry, Host.active session.host with
+  | Some registry, Some active when current () ->
+    let tabs = Primary.in_window registry active.window in
+    let open_tab (w : Workspace.Arrangement.t) =
+      activate_workspace session w.id;
+      on_open ();
+      return ()
+    in
+    let plan () =
+      if fpga_layout_editable session && Option.is_some (fpga_target session.fpga)
+      then Option.bind session.host.registry ~f:(fun registry ->
+        Primary.explicit ~retire_stock_tabs:false registry ~window:active.window ~kind
+          ~personalized:(fpga_workspace_personalized session registry))
+      else None
+    in
+    let perform ((mutation, _) as selected) =
+      apply_primary_fpga_plan session captured selected ~on_open
+        ~current:(fun () -> current ()
+          && Option.exists (plan ()) ~f:(fun (next, _) ->
+            Workspace.Mutation.equal mutation next))
+    in
+    let plan = plan () in
+    let first_in_order =
+      List.find registry.workspaces ~f:(fun w ->
+        Workspace.Window_id.equal w.window active.window)
+    in
+    (match plan, first_in_order, tabs with
+     | _, Some primary, _
+       when primary.closed && String.equal primary.name "Overview"
+            && Primary.fpga_preset_id primary.preset ->
+       apply_primary_fpga_plan session captured ~current
+         (Reopen_workspace primary.id, Some primary.id) ~on_open
+     | Some ((Workspace.Mutation.Upgrade_fpga_overview _, _) as plan), _, _ -> perform plan
+     | _, _, primary :: _ when Primary.fpga_preset_id primary.preset -> open_tab primary
+     | _ ->
+       let alternative =
+         if primary_only then None else List.find tabs ~f:(fpga_workspace_contains registry)
+       in
+       (match alternative, plan with
+        | Some workspace, _ -> open_tab workspace
+        | None, Some plan -> perform plan
+        | None, None ->
+          session.host <- { session.host with
+            notice = "No primary FPGA Overview is open; reopen it or restore an FPGA preset on the intended tab" };
+          return ()))
+  | _ -> return ()
+;;
+
+let fpga_palette session captured ?(commands = []) argument =
+  session.host <- { session.host with palette = Some
+    { capture = captured; commands; query = ""; index = 0; viewport = `Follow 0; argument } }
+;;
+
+let fpga_text session captured rows =
+  fpga_palette session captured (Some (Fpga_text (List.map rows ~f:Artifact_view.safe)))
+;;
+
+let fpga_set_selection session key f =
+  let fpga = session.fpga in
+  fpga.saved <- Fpga_ui.update { fpga.saved with target = Some key } key f;
+  fpga.touched <- true;
+  fpga.read_after <- Time_ns.epoch
+;;
+
+let fpga_command_reason session action =
+  if not (fpga_service session) then Some "The local daemon does not support FPGA jobs"
+  else if List.exists session.fpga.submissions ~f:(Fpga_action.equal action)
+  then Some "This FPGA request is already being submitted"
+  else None
+;;
+
+let fpga_launch_label (action : Fpga_action.t) =
+  Fpga_ui.target_title (action.kind, action.id)
+  ^ " · " ^ Fpga_ui.endpoint_title action.stage
+  ^ " · " ^ Option.value action.profile ~default:"default"
+;;
+
+let fpga_action catalog ((kind, id) : Fpga_ui.target) ~stage ~profile ~resume : Fpga_action.t =
+  { kind; id; stage; catalog_digest = catalog.Fpga_catalog.digest
+  ; profile = Option.some_if (Fpga_catalog.supports_profiles catalog) profile
+  ; resume }
+;;
+
 let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit =
   let open Bonsai_term in
   let captured_client = session.client in
@@ -7975,7 +8550,32 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
         if V1.Daemon_instance_id.equal instance_id session.hello.instance_id
         then restore_default_layout session captured ticket workspace definition
         else return ())
-    | Restore_default_layout_unavailable -> Effect.Ignore
+     | Restore_default_layout_unavailable -> Effect.Ignore
+     | Restore_fpga_overview ->
+       async (fun () ->
+         let current () =
+           Host.current session.host captured && phys_equal captured_client session.client
+           && fpga_only session
+         in
+         let kind = Option.value_map (fpga_target session.fpga) ~default:Presets.Image
+           ~f:(fun target -> fpga_layout_kind target.kind) in
+         let restore = ref None in
+         let%bind () =
+           open_primary_fpga_overview ~primary_only:true session captured ~kind ~current
+             ~on_open:(fun () -> restore := Host.capture session.host)
+         in
+         match !restore, session.host.registry, Host.active session.host with
+         | Some capture, Some registry, Some workspace
+           when Host.current session.host capture
+                && Presets.Primary_fpga_overview.fpga_preset_id workspace.preset
+                && (match Presets.Primary_fpga_overview.in_window registry workspace.window with
+                    | first :: _ -> Workspace.Workspace_id.equal first.id workspace.id
+                    | [] -> false) ->
+           let host, ticket = Host.begin_restore session.host capture in
+           session.host <- host;
+           let definition = Presets.find (Presets.fpga_preset kind) |> Option.value_exn in
+           restore_default_layout session capture ticket workspace.id definition
+         | _ -> return ())
      | Request_workspace_deletion ->
        session.host <- Host.open_workspace_deletion session.host captured;
        Effect.Ignore
@@ -7986,7 +8586,7 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
        workspace_lifecycle
          ~intent_current:(fun () -> Host.workspace_rename_current session.host captured rename)
          (Workspace.Mutation.Rename_workspace { workspace = captured.workspace; name })
-         ~on_snapshot:(fun ~before:_ snapshot ->
+             ~on_snapshot:(fun ~before:_ snapshot ->
            if List.exists snapshot.workspaces ~f:(fun w ->
                 Workspace.Workspace_id.equal w.id captured.workspace && String.equal w.name name)
            then
@@ -8001,7 +8601,7 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
                     Workspace.Workspace_id.equal w.id captured.workspace))
           then focus_workspace_fallback ~before snapshot
                  ("Deleted workspace: " ^ Artifact_view.safe deletion.name))
-    | Close_workspace id ->
+     | Close_workspace id ->
       let intent = session.host.layout_intent in
       workspace_lifecycle
         ~intent_current:(fun () ->
@@ -8013,9 +8613,22 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
             (List.find snapshot.workspaces ~f:(fun w ->
                Workspace.Workspace_id.equal w.id id && w.closed))
             ~f:(fun w ->
-              focus_workspace_fallback ~before snapshot
-                ("Closed workspace: " ^ Artifact_view.safe w.name)))
-    | Reopen_workspace id ->
+               focus_workspace_fallback ~before snapshot
+                 ("Closed workspace: " ^ Artifact_view.safe w.name)))
+      | Apply_fpga_workspace_defaults ->
+        (match fpga_workspace_defaults session with
+        | None ->
+          session.host <- { session.host with notice = "FPGA workspace defaults require an untouched stock layout" };
+          Effect.Ignore
+         | Some ((mutation, _) as plan) ->
+            async (fun () ->
+              apply_primary_fpga_plan session captured plan
+                ~current:(fun () ->
+                  Host.current session.host captured && Result.is_ok (validate ())
+                  && Option.exists (fpga_workspace_defaults session) ~f:(fun (next, _) ->
+                    Workspace.Mutation.equal mutation next))
+                ~on_open:(fun () -> don't_wait_for (refresh_fpga session))))
+     | Reopen_workspace id ->
       let intent = session.host.layout_intent in
       workspace_lifecycle
         ~intent_current:(fun () -> phys_equal session.host.layout_intent intent)
@@ -8107,8 +8720,352 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
           | Error message -> session.host <- { session.host with notice = message }
           | Ok payload ->
             session.snapshot <- State.add_job_if_absent session.snapshot payload.job))
-    | Refresh_integration -> async (fun () -> refresh_integration session)
-    | (Manage_project | Share_with_cobalt) as project_action ->
+     | Refresh_integration -> async (fun () -> refresh_integration session)
+     | Open_fpga requested ->
+       async (fun () ->
+         match fpga_root session with
+         | None -> return ()
+         | Some root ->
+           let%bind () = load_fpga_layout session in
+           let%bind catalog = In_thread.run (fun () -> Fpga_catalog.load ~root) in
+           if not (Host.current session.host captured && phys_equal captured_client session.client)
+           then return ()
+           else (
+             let fpga = session.fpga in
+             fpga.catalog <- catalog;
+             let target =
+               match requested, catalog with
+               | Some key, Ok (Some catalog) -> List.find (Fpga_ui.targets catalog) ~f:(fun t ->
+                   Fpga_ui.equal_target key (Fpga_ui.key t))
+               | None, _ -> fpga_target fpga
+               | _ -> None
+             in
+             if Option.is_some requested && Option.is_none target
+             then (
+               session.host <- { session.host with notice = "FPGA target is no longer declared" };
+               return ())
+             else
+               let kind = Option.value_map target ~default:Presets.Image
+                 ~f:(fun target -> fpga_layout_kind target.kind) in
+                let on_open () =
+                   Option.iter requested ~f:(fun key ->
+                     fpga.saved <- { fpga.saved with target = Some key };
+                     fpga.touched <- true);
+                   fpga.read_after <- Time_ns.epoch;
+                   session.browser <- None;
+                   Option.iter (List.find (Host.tiles session.host) ~f:(fun tile ->
+                     String.equal tile.kind "fpga-target")) ~f:(fun tile ->
+                       session.host <- { session.host with focus = Some tile.id });
+                    don't_wait_for (refresh_fpga session)
+                in
+                if fpga_only session
+                then open_primary_fpga_overview session captured ~kind
+                       ~current:(fun () ->
+                         Host.current session.host captured
+                         && phys_equal captured_client session.client
+                         && fpga_only session)
+                       ~on_open
+                else open_target_workspace session ~preset:(Presets.fpga_preset kind)
+                       ~contains:fpga_workspace_contains ~on_open))
+     | Open_asic_context ->
+       async (fun () ->
+         open_target_workspace session ~preset:"overview"
+           ~contains:(fun _ workspace -> Option.equal String.equal workspace.preset (Some "overview"))
+           ~on_open:(fun () ->
+             session.browser <- None;
+             session.host <- Host.open_chip_picker session.host))
+     | Fpga_profile (key, profile) ->
+       if Option.equal Fpga_ui.equal_target (Some key) (Option.map (fpga_target session.fpga) ~f:Fpga_ui.key)
+       then fpga_set_selection session key (fun selected -> { selected with profile });
+       Effect.Ignore
+     | Fpga_through (key, through) ->
+       if Option.equal Fpga_ui.equal_target (Some key) (Option.map (fpga_target session.fpga) ~f:Fpga_ui.key)
+       then fpga_set_selection session key (fun selected -> { selected with through });
+       Effect.Ignore
+     | Review_fpga action ->
+       let title = "Confirm FPGA launch · " ^ fpga_launch_label action in
+       let description =
+         Option.value_map action.resume ~default:"fresh run · no checkpoint"
+           ~f:(fun parent -> "continue from " ^ parent ^ " · new run directory")
+       in
+       fpga_palette session captured None ~commands:
+         [ Host.command ?unavailable:(fpga_command_reason session action)
+             "fpga.launch-confirm" title description (Launch_fpga action) ];
+       Effect.Ignore
+     | Fpga_input (pane, input) ->
+       let menu commands = fpga_palette session captured ~commands None in
+       let text = fpga_text session captured in
+       let fpga = session.fpga in
+       let scroll f =
+         Option.iter (Host.focused session.host) ~f:(fun tile ->
+           if Option.equal Fpga_ui.equal_pane (Some pane) (Fpga_ui.pane tile.kind)
+           then (
+             let local = Host.local session.host tile.id in
+             session.host <- Host.set_local session.host tile.id
+               { local with scroll = Int.clamp_exn (f local.scroll) ~min:0 ~max:65_536 }))
+       in
+       let picker () =
+         let targets =
+           Option.value_map (Result.ok fpga.catalog |> Option.join) ~default:[] ~f:Fpga_ui.targets
+         in
+         let targets = List.map targets ~f:(fun target ->
+           Host.command
+             ("fpga.target." ^ Fpga_action.Kind.name target.kind ^ "." ^ target.id)
+             ("Select " ^ Fpga_ui.target_title (Fpga_ui.key target)) target.part
+             (Open_fpga (Some (Fpga_ui.key target)))) in
+         let asic =
+           if fpga_only session then []
+           else [ Host.command "fpga.select-asic" "Select ASIC chip…"
+                    "ASIC Overview and launch context" Open_asic_context ]
+         in
+         if List.is_empty (targets @ asic) then text [ "No FPGA targets are available." ]
+         else menu (targets @ asic)
+       in
+       (match pane, input, fpga.catalog, fpga_target fpga with
+        | _, Pick_target, _, _ | Target, Open, _, _ -> picker (); Effect.Ignore
+        | _, _, Ok (Some catalog), Some target ->
+          let key = Fpga_ui.key target in
+          let selected = Fpga_ui.selection fpga.saved key in
+          let runs = Option.value (Result.ok (fpga_runs fpga key)) ~default:[] in
+          let run = Fpga_ui.inspected runs selected in
+          let set f = fpga_set_selection session key f in
+          let pin (run : V1.Fpga_run.snapshot) =
+            set (fun selected -> { selected with pinned = Some run.directory; stage = None; artifact = None })
+          in
+          let with_run f = Option.iter run ~f in
+          let effect f = f (); Effect.Ignore in
+          (match pane, input with
+           | _, Pick_profile ->
+             menu (List.map catalog.profiles ~f:(fun profile ->
+               Host.command ("fpga.profile." ^ profile.id) ("Profile: " ^ profile.label)
+                 profile.id (Fpga_profile (key, profile.id))));
+             Effect.Ignore
+           | _, Pick_through ->
+             menu (List.map (Fpga_ui.endpoints catalog target.kind) ~f:(fun stage ->
+               Host.command ("fpga.through." ^ Fpga_action.Stage.name stage)
+                 ("Through: " ^ Fpga_ui.endpoint_title stage) "set launch endpoint"
+                 (Fpga_through (key, stage))));
+             Effect.Ignore
+           | _, Review_launch ->
+             (match Fpga_ui.profile catalog selected with
+              | None -> effect (fun () -> text [ "Saved profile is no longer declared. Choose a profile first." ])
+              | Some _ when not (List.mem (Fpga_ui.endpoints catalog target.kind) selected.through
+                                   ~equal:Fpga_action.Stage.equal) ->
+                effect (fun () -> text [ "Saved endpoint is no longer declared. Choose a through-stage first." ])
+              | Some _ ->
+                execute_host session captured
+                  (Review_fpga (fpga_action catalog key ~stage:selected.through
+                     ~profile:selected.profile ~resume:None)) ~exit)
+           | Runs, Move delta ->
+             effect (fun () ->
+               Option.iter (Fpga_ui.move runs
+                 ~key:(fun r -> r.V1.Fpga_run.directory)
+                 ~current:(Option.map run ~f:(fun r -> r.directory)) delta) ~f:pin)
+           | Runs, Follow ->
+             effect (fun () -> set (fun s -> { s with pinned = None; stage = None; artifact = None }))
+           | Runs, Pin -> effect (fun () -> with_run pin)
+           | Runs, Set_baseline ->
+             effect (fun () -> with_run (fun run ->
+               if Option.equal String.equal selected.baseline (Some run.directory)
+               then set (fun s -> { s with baseline = None })
+               else if run.validated then set (fun s -> { s with baseline = Some run.directory })
+               else text [ "An FPGA baseline requires a validated completed run." ]))
+           | _, Compare ->
+             effect (fun () ->
+               let baseline = Option.bind selected.baseline ~f:(fun directory ->
+                 List.find runs ~f:(fun r -> String.equal r.directory directory)) in
+               match baseline, run with
+               | Some baseline, Some candidate when not (String.equal baseline.directory candidate.directory) ->
+                 (match Fpga_run.compare ~baseline ~candidate with
+                  | Ok comparison -> text (Fpga_ui.comparison comparison)
+                  | Error error -> text [ error ])
+               | _ -> text [ "Mark a baseline with b in FPGA runs, then select a different run." ])
+           | _, Continue ->
+             effect (fun () ->
+               match run with
+               | None -> text [ "Select a completed image run with a checkpoint." ]
+               | Some run ->
+                 let commands =
+                   if not (Fpga_catalog.supports_profiles catalog) then []
+                   else List.filter_map (Fpga_ui.checkpoint_endpoints run) ~f:(fun stage ->
+                     let action = fpga_action catalog key ~stage ~profile:run.profile
+                       ~resume:(Some run.directory) in
+                     let has_checkpoint = Option.exists (Fpga_run.checkpoint action run.action)
+                       ~f:(List.mem run.artifacts ~equal:String.equal) in
+                     Option.some_if
+                       (has_checkpoint
+                        && List.mem (Fpga_ui.endpoints catalog target.kind) stage ~equal:Fpga_action.Stage.equal)
+                       (Host.command ("fpga.continue." ^ Fpga_action.Stage.name stage)
+                          ("Continue checkpoint through " ^ Fpga_ui.endpoint_title stage)
+                          (Fpga_ui.run_label run) (Review_fpga action)))
+                 in
+                 if List.is_empty commands then text [ "No usable checkpoint for a later endpoint." ]
+                 else menu commands)
+           | Stages, Move delta ->
+             effect (fun () -> with_run (fun run ->
+               Option.iter (Fpga_ui.move run.stages ~key:Fpga_ui.stage_key
+                 ~current:(Option.map (Fpga_ui.selected_stage selected run) ~f:Fpga_ui.stage_key)
+                 delta) ~f:(fun row -> set (fun s -> { s with stage = Some (Fpga_ui.stage_key row) }))))
+           | Stages, Open ->
+             effect (fun () -> with_run (fun run ->
+               let stage = Option.value_map (Fpga_ui.selected_stage selected run)
+                 ~default:[] ~f:(fun row ->
+                   [ row.stage.label ^ " · " ^ (if row.requested then Fpga_ui.progress row.status else "Not requested")
+                   ; Option.value_map row.duration_ms ~default:"Duration unavailable"
+                       ~f:(fun ms -> sprintf "Stage duration: %.3fs" (ms /. 1000.))
+                   ; "Launch endpoint containing stage: " ^ Fpga_ui.endpoint_title row.stage.through
+                   ; "" ]) in
+               text (stage @ Fpga_ui.details run)))
+           | Runs, Open ->
+             Option.value_map run ~default:Effect.Ignore ~f:(fun run ->
+               execute_host session captured (Fpga_details run.directory) ~exit)
+           | Artifacts, Move delta ->
+             effect (fun () -> with_run (fun run ->
+               Option.iter (Fpga_ui.move run.artifacts ~key:Fn.id
+                 ~current:(Fpga_ui.selected_artifact selected run) delta) ~f:(fun artifact ->
+                   set (fun s -> { s with artifact = Some artifact }))))
+           | Artifacts, Open | Log, Open ->
+             Option.value_map run ~default:Effect.Ignore ~f:(fun run ->
+               let artifact = Fpga_ui.selected_artifact selected run in
+               if Fpga_ui.equal_pane pane Artifacts && Option.is_none artifact
+               then Effect.Ignore
+               else execute_host session captured (Fpga_preview (run.directory,
+                 if Fpga_ui.equal_pane pane Log then None else artifact)) ~exit)
+           | Log, Follow -> effect (fun () -> scroll (fun _ -> 0))
+           | Log, (Move n | Scroll n) -> effect (fun () -> scroll (fun old -> old - n))
+           | (Timing | Resources), (Move n | Scroll n) ->
+             effect (fun () -> scroll (fun old -> old + n))
+           | Target, Details ->
+             effect (fun () -> text (
+               [ Fpga_ui.target_title key; "Part: " ^ target.part; "Top: " ^ target.top
+               ; "Sources: " ^ target.directory
+               ]
+               @ List.map (Option.to_list target.board) ~f:(fun id -> "Board: " ^ id)
+               @ List.map target.constraints ~f:(fun path -> "Constraint: " ^ path)
+               @ List.map target.uses ~f:(fun ip -> "Uses IP: " ^ ip)))
+           | _, Details -> effect (fun () -> with_run (fun run -> text (Fpga_ui.details run)))
+           | _ -> Effect.Ignore)
+        | _ -> text [ "No FPGA target is selected." ]; Effect.Ignore)
+     | Launch_fpga action ->
+       (match fpga_root session, session.opened with
+        | Some _, Some opened when Option.is_none (fpga_command_reason session action) ->
+           let instance_id = session.hello.instance_id in
+           let browser = session.browser in
+           let fpga = session.fpga in
+          let message text =
+            session.host <- { session.host with notice = Artifact_view.safe text };
+            (match browser, session.browser with
+             | Some before, Some current when phys_equal before.lifetime current.lifetime ->
+               session.browser <- Some { current with message = Artifact_view.safe text }
+             | _ -> ())
+          in
+          let label = Fpga_action.label action in
+           async (fun () ->
+             match fpga_command_reason session action with
+             | Some reason -> message reason; return ()
+             | None ->
+               fpga.submissions <- action :: fpga.submissions;
+               message ("Submitting FPGA " ^ label ^ "…");
+               let%map response = request session.diagnostics_file (fun () ->
+                 Http.Client.submit_job captured_client
+                   { instance_id; project = opened.project.id; action = Run_fpga action
+                   ; submission_key = submission_key "fpga"
+                   }) in
+               fpga.submissions <- List.filter fpga.submissions ~f:(Fn.non (Fpga_action.equal action));
+               if phys_equal captured_client session.client
+                  && V1.Daemon_instance_id.equal instance_id session.hello.instance_id
+                  && Option.exists (current_project session) ~f:(fun p -> Project_id.equal p.id opened.project.id)
+               then (
+                 match response with
+                 | Error reason -> message ("FPGA submission failed: " ^ reason)
+                 | Ok payload ->
+                   session.snapshot <- State.add_job_if_absent session.snapshot payload.job;
+                   fpga.read_after <- Time_ns.epoch;
+                   message ("Submitted FPGA " ^ label);
+                   don't_wait_for (refresh_fpga session)))
+        | _ -> Effect.Ignore)
+      | (Fpga_history _ | Fpga_details _ | Fpga_preview _ | Fpga_summary _) as action ->
+        let form = fpga_palette session captured in
+        let text = fpga_text session captured in
+        let status (run : V1.Fpga_run.snapshot) =
+          match run.lifecycle with
+          | Active ->
+            Option.value_map (List.find (project_jobs session) ~f:(fun j -> Job_id.equal j.id run.job))
+              ~default:"Active" ~f:(fun job -> Job.State.sexp_of_t job.state |> Sexp.to_string)
+          | lifecycle -> Fpga_ui.lifecycle lifecycle
+       in
+       (match fpga_root session, action with
+        | Some _, Fpga_summary rows -> text rows; Effect.Ignore
+        | Some root, _ ->
+          let token = ref () in
+          form (Some (Starter_wait token));
+          let owns_wait () =
+            match session.host.palette with
+            | Some { argument = Some (Starter_wait current); _ } -> phys_equal token current
+            | _ -> false
+          in
+          async ~on_rejected:(fun () ->
+             if owns_wait () then session.host <- { session.host with palette = None })
+             (fun () ->
+               let active_jobs = List.filter_map (project_jobs session) ~f:(fun job ->
+                 Option.some_if (not (Job.is_terminal job)) job.id) in
+               let%map result = In_thread.run (fun () ->
+                 let open Result.Let_syntax in
+                 match action with
+                 | Fpga_history target ->
+                   let%map runs = Fpga_run.snapshots ~active_jobs ~root ~target () in `Runs runs
+                 | Fpga_details directory ->
+                   let%map run = Fpga_run.snapshot ~active_jobs ~root ~directory () in
+                   `Details run
+                 | Fpga_preview (directory, artifact) ->
+                   let name = Option.value_map artifact ~default:Fpga_run.log_name ~f:(fun path ->
+                     Filename.concat Fpga_run.output_name path) in
+                   let rows =
+                     match Fpga_run.preview ~root ~directory ~artifact with
+                     | Error reason -> [ reason ]
+                     | Ok (contents, truncated) ->
+                       String.split_lines contents
+                       @ if truncated then [ ""; "Preview capped at 64 KiB; full file retained." ] else []
+                   in
+                   Ok (`Text (Filename.concat directory name :: "" :: rows))
+                | _ -> assert false)
+              in
+              if owns_wait () && Host.current session.host captured
+                 && phys_equal captured_client session.client
+              then (
+                match result with
+                | Error reason -> text [ reason ]
+                | Ok (`Text rows) -> text rows
+                 | Ok (`Runs []) -> text [ "No matching FPGA runs yet." ]
+                 | Ok (`Runs runs) ->
+                   form None ~commands:(List.map runs ~f:(fun run ->
+                     Host.command run.directory
+                       (Fpga_action.label run.action ^ " · " ^ status run
+                        ^ " · " ^ run.profile ^ " · " ^ Filename.basename run.directory)
+                       run.directory (Fpga_details run.directory)))
+                 | Ok (`Details run) ->
+                   let summary =
+                     Fpga_ui.details run
+                     @ List.filter_map (Fpga_ui.metrics_rows run.metrics) ~f:(fun (label, value) ->
+                       Option.map value ~f:(sprintf "%s: %.6g" label))
+                   in
+                   let preview label path =
+                     Host.command ("fpga.preview." ^ label) label run.directory
+                       (Fpga_preview (run.directory, path))
+                   in
+                   form None ~commands:(
+                     [ Host.command "fpga.summary" ("Run summary · " ^ status run) run.directory
+                         (Fpga_summary summary)
+                     ; preview "Read console log" None
+                     ]
+                     @ List.map run.artifacts ~f:(fun name ->
+                       let prefix = if run.validated then "Read " else "Read partial " in
+                       preview (prefix ^ Artifact_view.safe name) (Some name))
+                     @ List.filter_map (project_jobs session) ~f:(fun job ->
+                       Option.some_if (Job_id.equal job.id run.job && not (Job.is_terminal job))
+                         (Host.command "fpga.cancel" "Cancel FPGA run" run.directory (Cancel job.id))))))
+        | _ -> Effect.Ignore)
+     | (Manage_project | Share_with_cobalt) as project_action ->
       (* A preference read begun during startup must not replace the inspection
          the user opened this surface from. *)
       let origin = Workspace.Workspace_id.to_string captured.workspace in
@@ -8129,13 +9086,22 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
          let new_module =
            match build_tool with Dune -> None | Bazel -> find "project.new-module"
          in
-         let libraries, asic =
-           match ip with
-           | None -> [], None
-           | Some _ ->
-             ( library_commands session ~f:(fun label dir -> label, dir)
-             , match build_tool with Dune -> session.asic | Bazel -> None )
-         in
+          let libraries = library_commands session ~f:(fun label dir -> label, dir) in
+          let asic = match build_tool with Dune -> session.asic | Bazel -> None in
+          let catalog =
+            match fpga_root session with
+            | None -> Ok None
+            | Some root -> Fpga_catalog.load ~root
+          in
+          let fpga_groups, ip_libraries, message =
+            match catalog with
+            | Ok None -> [], None, ""
+            | Error error -> [], None, Artifact_view.safe ("Invalid FPGA catalog: " ^ error)
+            | Ok (Some catalog) ->
+              ( fpga_groups ~launchable:(fpga_service session) catalog
+              , Some (List.map catalog.ip ~f:(fun ip -> ip.id, ip.directory))
+              , "" )
+          in
          let local_project =
            Option.map (editor_project session) ~f:(fun project -> project.id, project.root)
          in
@@ -8149,13 +9115,14 @@ let rec execute_host ?(validate = fun () -> Ok ()) session captured action ~exit
          session.browser_epoch <- session.context_epoch;
          session.browser <-
            Some
-             (Browser.create
-                captured
-                (Browser.catalog ~build_tool ?ip ?new_module ~share:share_command ~libraries
-                   ~browse_directory:(Browser.browse_directory ~local_project)
+              { (Browser.create
+                 captured
+                 (Browser.catalog ~build_tool ?ip ?new_module ~share:share_command ~libraries
+                    ~can_author:(Option.is_some ip) ~fpga_groups ?ip_libraries
+                    ~browse_directory:(Browser.browse_directory ~local_project)
                    ~chip_directory:(fun chip ->
                      List.Assoc.find chip_directories chip ~equal:String.equal)
-                   asic));
+                    asic)) with message };
          Effect.Ignore)
     | Browse_chip_profiles chip ->
       (match session.browser, session.opened with

@@ -38,6 +38,8 @@ let create ~application_version ~instance_id ~service =
             ; "updates"
             ; "open-project"
             ; "submit-job"
+            ; V1.Fpga_action.capability
+            ; V1.Fpga_read.capability
             ; "refresh-integration"
             ; "generate-rtl"
             ; "cancel-job"
@@ -45,6 +47,8 @@ let create ~application_version ~instance_id ~service =
             ; "read-artifact"
             ; "read-hierarchy"
             ; "workspace"
+            ; Workspace.Mutation.close_workspaces_capability
+            ; Workspace.Mutation.primary_fpga_overview_capability
             ; "asic"
             ; Asic.automatic_discovery_capability
             ; Asic.cached_summary_validation_capability
@@ -242,14 +246,22 @@ let handle_post t ~path ~headers ~body =
            operation_response
              (Service.open_project_with_discovery t.service request)
              V1.Open_project.Response.sexp_of_t)
-      | Ok body when String.equal path "/api/v1/submit-job" ->
+       | Ok body when String.equal path "/api/v1/submit-job" ->
         (match decode body V1.Submit_job.Request.t_of_sexp with
          | Error error ->
            boundary_error `Bad_request error.kind "malformed submit-job request"
          | Ok request ->
            operation_response
              (Execution.submit (Execution.of_service t.service) request)
-             V1.Submit_job.Response.sexp_of_t)
+              V1.Submit_job.Response.sexp_of_t)
+       | Ok body when String.equal path V1.Fpga_read.rpc_path ->
+         (match decode body V1.Fpga_read.Request.t_of_sexp with
+          | Error error ->
+            boundary_error `Bad_request error.kind "malformed FPGA read request"
+          | Ok request ->
+            operation_response
+              (Service.fpga_read t.service request)
+              V1.Fpga_read.Response.sexp_of_t)
       | Ok body when String.equal path "/api/v1/refresh-integration" ->
         (match decode body V1.Refresh_integration.Request.t_of_sexp with
          | Error error ->
@@ -366,7 +378,8 @@ let callback t ~body _peer request =
        , ( "/api/v1/snapshot"
          | "/api/v1/updates"
          | "/api/v1/open-project"
-         | "/api/v1/submit-job"
+          | "/api/v1/submit-job"
+          | "/api/v1/fpga-read"
          | "/api/v1/refresh-integration"
          | "/api/v1/generate-rtl"
          | "/api/v1/cancel-job"

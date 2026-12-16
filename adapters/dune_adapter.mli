@@ -48,3 +48,12 @@ val action_invocation
   -> environment:V1.Environment_selection.t
   -> V1.Dune_action.t
   -> Invocation.t
+
+val fpga_invocation
+  :  ?resume_output:string
+  -> root:string
+  -> environment:V1.Environment_selection.t
+  -> executable:string
+  -> output:string
+  -> V1.Fpga_action.t
+  -> Invocation.t
